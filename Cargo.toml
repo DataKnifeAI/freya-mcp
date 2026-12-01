@@ -1,0 +1,31 @@
+[package]
+name = "freya-mcp"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/DataKnifeAI/freya-mcp"
+authors = ["DataKnifeAI"]
+description = "Freya MCP server — thin Streamable HTTP proxy over freya-api"
+
+[[bin]]
+name = "freya-mcp"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["multipart"] }
+clap = { version = "4", features = ["derive", "env"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rmcp = { version = "3.11", default-features = false, features = [
+    "server",
+    "macros",
+    "transport-streamable-http-server",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "fs", "io-util", "process"] }
+tokio-util = "0.7"
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+urlencoding = "2"
