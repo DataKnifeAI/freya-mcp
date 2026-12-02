@@ -3,11 +3,11 @@
 #
 # Distroless nonroot (UID 65532) — matches monorepo mcp stage.
 # cargo-chef: cook deps when Cargo.lock unchanged.
-# Stay on rust:1.88 — do not COPY rust-toolchain.toml (stable+components)
+# Stay on rust:1.89 — do not COPY rust-toolchain.toml (stable+components)
 # into planner/builder or rustup re-downloads on every src-only prepare.
 # Do NOT add a `# syntax=docker/dockerfile:…` line (GitLab rootless buildkit).
 
-FROM rust:1.88-bookworm AS chef
+FROM rust:1.89-bookworm AS chef
 WORKDIR /src
 RUN cargo install cargo-chef --locked --version 0.1.72
 
