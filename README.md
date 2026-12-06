@@ -4,7 +4,7 @@
 
 **Freya MCP proxy** — agent-facing Streamable HTTP for [DataKnifeAI](https://dataknife.ai) Freya. Exposes Freya Studio tools at **`/mcp`** by calling [freya-api](https://github.com/DataKnifeAI/freya-api) `/v1/*`. This repo builds Harbor image **`library/freya-mcp`**.
 
-Meta compose/pins and the full stack stay in [freya](https://github.com/DataKnifeAI/freya).
+Meta compose/pins, stack docs, and the channel/compat scaffold live in [freya-web](https://github.com/DataKnifeAI/freya-web) (`deploy/compose/`, `docs/stack/`, `channels/`).
 
 ## What it is
 
@@ -18,12 +18,11 @@ Meta compose/pins and the full stack stay in [freya](https://github.com/DataKnif
 | Component | Role vs this MCP |
 |-----------|------------------|
 | [freya-api](https://github.com/DataKnifeAI/freya-api) | Upstream `/v1` contract this proxy calls |
-| [freya-web](https://github.com/DataKnifeAI/freya-web) | Studio UI — same API; not required to run MCP |
+| [freya-web](https://github.com/DataKnifeAI/freya-web) | Studio UI — same API; also hosts Compose pins, stack docs, channels |
 | [freya-worker](https://github.com/DataKnifeAI/freya-worker) | GPU path reached only via freya-api |
 | [freya-operator](https://github.com/DataKnifeAI/freya-operator) | Pins `mcpImage` on FreyaStudio |
-| [freya](https://github.com/DataKnifeAI/freya) | Meta — Compose pins, compat/channel manifest (FOO-48) |
 
-**Compat:** keep **mcp ↔ api** aligned (prefer same minor while MCP stays a thin proxy). Treat as **mcp ^0.1 requires api ^0.1** until the FOO-48 matrix lands in meta. New `/v1` tools need a follow-up MCP PR; Phase 5 draft/tool parity is cross-repo work gated on that matrix.
+**Compat:** keep **mcp ↔ api** aligned (prefer same minor while MCP stays a thin proxy). Treat as **mcp ^0.1 requires api ^0.1** until the FOO-48 matrix lands in [freya-web `channels/`](https://github.com/DataKnifeAI/freya-web/tree/main/channels). New `/v1` tools need a follow-up MCP PR; Phase 5 draft/tool parity is cross-repo work gated on that matrix.
 
 ## Quick start
 
@@ -47,7 +46,7 @@ docker run --rm -p 8090:8090 \
   freya-mcp:local
 ```
 
-Published image name: **`library/freya-mcp`** (Harbor). Operator / Compose pin the tag; this repo does not own cluster manifests.
+Published image name: **`library/freya-mcp`** (Harbor). Operator / [freya-web Compose](https://github.com/DataKnifeAI/freya-web/tree/main/deploy/compose) pin the tag; this repo does not own cluster manifests.
 
 ## Layout
 
