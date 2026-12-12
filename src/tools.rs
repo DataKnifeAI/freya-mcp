@@ -76,7 +76,8 @@ pub struct GenerateArgs {
     /// Use the last gallery sidecar (sampler, cfg, steps, clip skip, seed). Useful when iterating.
     #[serde(default)]
     pub reuse_meta: Option<bool>,
-    /// LoRA weights for this render. Omit to copy Studio pins. Pass `[]` to send no pins.
+    /// LoRA weights for this render. Omit to copy the Studio pin list at generate time.
+    /// Pass the reviewed pins to bind that list. Pass `[]` to send no pins.
     /// Each item: `name`, optional `path`, `scale`, `baseModel`, `versionId`, `modelId`.
     /// Do not put `triggerWord` here; freya-api ignores it. Include listed triggers in `prompt`.
     #[serde(default)]
@@ -923,7 +924,7 @@ impl FreyaMcp {
     }
 
     #[tool(
-        description = "Direct GIF or video render. Ask for the action before calling if it is missing. Omit modality: local targets default to gif, cloud targets default to video. modality=video with a local target is rejected; pass modality=gif or backend=cloud. Omit backend to prefer local when the worker is reachable. Omit loras to copy Studio pins. See the video_or_asset prompt. Example: example-red-fox runs left to right, camera locked."
+        description = "Direct GIF or video render. Ask for the action before calling if it is missing. Omit modality: local targets default to gif, cloud targets default to video. modality=video is rejected when the resolved target is local, including an omitted backend while the worker is reachable; pass backend=cloud for video, or modality=gif for local motion. Omit backend to prefer local when the worker is reachable. Omit loras to copy Studio pins; pass the reviewed pins to bind that list. See the video_or_asset prompt. Example: example-red-fox runs left to right, camera locked."
     )]
     async fn generate_video(
         &self,
@@ -1448,7 +1449,7 @@ impl FreyaMcp {
     }
 
     #[tool(
-        description = "List session LoRA pins, including triggerWord when the card stored one. Call before generate so you can keep the subject and include listed triggers. Checkpoints are not pins. No secrets."
+        description = "List session LoRA pins, including triggerWord when the card stored one. Call before generate so you can keep the subject and include listed triggers. Pass the reviewed pins on generate if that list must be the one used; omitted loras copies the Studio list at generate time. Checkpoints are not pins. No secrets."
     )]
     async fn list_pins(&self) -> Result<CallToolResult, McpError> {
         let studio = self.api.get_json("/v1/studio").await.map_err(map_err)?;

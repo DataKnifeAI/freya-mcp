@@ -88,8 +88,10 @@ name is not the subject.
 one question. Choices: fox in that style, knight instead, or unpin. Do not \
 generate the knight while the user asked for the fox. If they dismiss, generate \
 the fox and say how the pin was used.
-- generate_image copies Studio pins when `loras` is omitted. Pass `loras` to \
-override that list for one call. An empty `loras` array sends no pins.
+- generate_image copies Studio pins when `loras` is omitted. That copy is the \
+list at generate time, which can differ from an earlier list_pins call. Pass \
+the reviewed pins in `loras` to bind that list. Pass `loras` to override the \
+list for one call. An empty `loras` array sends no pins.
 - Pin cards may store `triggerWord`. freya-api `/v1/generate` does not read \
 that field from `loras`. MCP appends a listed trigger to the prompt when it is \
 absent, unless enhance=off. A trigger is taken only from the pin that matches \
@@ -165,7 +167,7 @@ Guide a still image. You ask the questions; Freya tools only render.
 2. Lock the subject from the user's words. If it is missing, ask once. Do not generate yet.
 3. Call list_pins. If a pin conflicts with the subject, ask once (keep subject with the pin as style, switch subject, or unpin).
 4. If a slot is still open and would change the image, ask at most 3 questions. Otherwise state defaults and continue.
-5. Call generate_image with the subject words at the head of the prompt. Omit backend to prefer the local worker. Pass backend=cloud only when the user wants cloud.
+5. Call generate_image with the subject words at the head of the prompt. To use the pins just reviewed, pass them in loras; omitted loras copies the Studio list at generate time. Omit backend to prefer the local worker. Pass backend=cloud only when the user wants cloud.
 6. If a pin lists a trigger, include it in the prompt when it is not already there. generate_image also appends a missing pin trigger unless enhance=off.
 7. Show the result. Do not start a new interview for lighting or pose.
 
@@ -200,7 +202,7 @@ pub const PROMPT_VIDEO_ASSET: &str = "\
 Guide a video, GIF, icon, logo, or other asset.
 
 1. Lock the subject first. For GIF or video, the action is required; ask if it is missing. Duration and camera can default, and you should say the default.
-2. Local motion is a worker GIF. With backend=local, omit modality or pass modality=gif. modality=video with backend=local is rejected. Pass backend=cloud for cloud video.
+2. Local motion is a worker GIF. With backend=local, omit modality or pass modality=gif. modality=video is rejected when the resolved target is local, including the omitted-backend default while the worker is reachable. Pass backend=cloud for cloud video.
 3. Image-to-motion: keep the existing frame's subject. Prompt the motion and camera only.
 4. Icons and logos: default square and say so. Keep quoted text in the prompt. Do not invent a brand name.
 5. If the user mixed a still, a video, and a logo in one turn, do the first job and offer the others as choices.
