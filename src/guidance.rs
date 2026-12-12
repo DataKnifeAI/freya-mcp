@@ -445,16 +445,18 @@ fn trigger_present(prompt: &str, trigger: &str) -> bool {
             || !hay[..start]
                 .chars()
                 .next_back()
-                .is_some_and(|c| c.is_ascii_alphanumeric());
+                .is_some_and(|c| c.is_alphanumeric());
         let after_ok = end == hay.len()
             || !hay[end..]
                 .chars()
                 .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric());
+                .is_some_and(|c| c.is_alphanumeric());
         if before_ok && after_ok {
             return true;
         }
-        from = start + 1;
+        // `find` returns a char boundary. Step one full character so the next
+        // slice cannot land inside a multi-byte letter.
+        from = start + hay[start..].chars().next().map(char::len_utf8).unwrap_or(1);
         if from >= hay.len() {
             break;
         }
@@ -623,6 +625,10 @@ mod tests {
         assert_eq!(again, prompt);
         let cathedral = append_missing_triggers("cathedral at sunset", &["cat".into()]);
         assert_eq!(cathedral, "cathedral at sunset, cat");
+        let accented = append_missing_triggers("café on a table", &["é".into()]);
+        assert_eq!(accented, "café on a table, é");
+        let already = append_missing_triggers("café, é", &["é".into()]);
+        assert_eq!(already, "café, é");
     }
 
     #[test]
