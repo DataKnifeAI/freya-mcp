@@ -431,19 +431,42 @@ pub fn pin_triggers(pins: &Value) -> Vec<String> {
     out
 }
 
+fn trigger_present(prompt: &str, trigger: &str) -> bool {
+    let hay = prompt.to_ascii_lowercase();
+    let needle = trigger.to_ascii_lowercase();
+    if needle.is_empty() {
+        return true;
+    }
+    let mut from = 0;
+    while let Some(rel) = hay[from..].find(&needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let before_ok = start == 0
+            || !hay[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        let after_ok = end == hay.len()
+            || !hay[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+        if from >= hay.len() {
+            break;
+        }
+    }
+    false
+}
+
 /// Append pin triggers the prompt does not already contain. Subject stays at the head.
 pub fn append_missing_triggers(prompt: &str, triggers: &[String]) -> String {
     let mut out = prompt.to_string();
-    let lower = prompt.to_ascii_lowercase();
     for trigger in triggers {
-        if trigger.is_empty() {
-            continue;
-        }
-        if lower.contains(&trigger.to_ascii_lowercase())
-            || out
-                .to_ascii_lowercase()
-                .contains(&trigger.to_ascii_lowercase())
-        {
+        if trigger.is_empty() || trigger_present(&out, trigger) {
             continue;
         }
         if !out.is_empty() && !out.ends_with(' ') && !out.ends_with(',') {
@@ -598,6 +621,8 @@ mod tests {
         assert!(prompt.contains("example-trigger"));
         let again = append_missing_triggers(&prompt, &["example-trigger".into()]);
         assert_eq!(again, prompt);
+        let cathedral = append_missing_triggers("cathedral at sunset", &["cat".into()]);
+        assert_eq!(cathedral, "cathedral at sunset, cat");
     }
 
     #[test]

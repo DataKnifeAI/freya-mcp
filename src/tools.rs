@@ -592,11 +592,8 @@ impl FreyaMcp {
             Some(items) => items.iter().map(lora_arg_json).collect(),
             None => guidance::pins_to_loras(&pins),
         };
-        let triggers = if explicit.is_some() {
-            triggers_for_loras(&pins, &loras)
-        } else {
-            guidance::pin_triggers(&pins)
-        };
+        // Triggers follow the LoRAs actually sent, including the implicit pin list.
+        let triggers = triggers_for_loras(&pins, &loras);
         Ok((loras, triggers))
     }
 
@@ -1612,5 +1609,14 @@ mod tests {
             "scale": 1.0
         })];
         assert!(triggers_for_loras(&pins, &other_path).is_empty());
+        let skipped = json!([
+            {"name": "example-style-pin", "path": "loras/example-style-pin.safetensors", "triggerWord": "example-trigger"},
+            {"name": "example-base", "path": "checkpoints/example-base.safetensors", "triggerWord": "example-base-trigger"}
+        ]);
+        let sent = guidance::pins_to_loras(&skipped);
+        assert_eq!(
+            triggers_for_loras(&skipped, &sent),
+            vec!["example-trigger".to_string()]
+        );
     }
 }
