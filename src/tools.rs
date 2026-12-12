@@ -498,7 +498,22 @@ fn lora_arg_json(lora: &GenerateLora) -> Value {
     Value::Object(obj)
 }
 
+fn json_id(value: Option<&Value>) -> Option<i64> {
+    let value = value?;
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|n| i64::try_from(n).ok()))
+        .or_else(|| value.as_str().and_then(|s| s.parse().ok()))
+}
+
+fn id_matches(pin: &Value, key: &str, wanted: i64) -> bool {
+    json_id(pin.get(key)) == Some(wanted)
+}
+
 /// Triggers from Studio pins that match the loras being sent.
+///
+/// A path, version id, or model id selects that asset. A name is used only
+/// when the LoRA has no stronger id and exactly one pin shares the name.
 fn triggers_for_loras(pins: &Value, loras: &[Value]) -> Vec<String> {
     let Some(items) = pins.as_array() else {
         return Vec::new();
@@ -507,20 +522,43 @@ fn triggers_for_loras(pins: &Value, loras: &[Value]) -> Vec<String> {
     for lora in loras {
         let name = lora.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let path = lora.get("path").and_then(|p| p.as_str()).unwrap_or("");
-        if let Some(pin) = items.iter().find(|pin| {
-            let pin_name = pin.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let pin_path = pin.get("path").and_then(|p| p.as_str()).unwrap_or("");
-            // An explicit path selects that file. Do not borrow another pin's trigger by name.
-            if !path.is_empty() {
-                pin_path == path
+        let version_id = json_id(lora.get("versionId"));
+        let model_id = json_id(lora.get("modelId"));
+        let pin = if !path.is_empty() {
+            items
+                .iter()
+                .find(|pin| pin.get("path").and_then(|p| p.as_str()).unwrap_or("") == path)
+        } else if version_id.is_some() || model_id.is_some() {
+            items.iter().find(|pin| {
+                version_id.is_none_or(|id| id_matches(pin, "versionId", id))
+                    && model_id.is_none_or(|id| id_matches(pin, "modelId", id))
+            })
+        } else if name.is_empty() {
+            None
+        } else {
+            let hits: Vec<_> = items
+                .iter()
+                .filter(|pin| {
+                    pin.get("name")
+                        .and_then(|n| n.as_str())
+                        .is_some_and(|pin_name| pin_name.eq_ignore_ascii_case(name))
+                })
+                .collect();
+            if hits.len() == 1 {
+                hits.first().copied()
             } else {
-                !name.is_empty() && pin_name.eq_ignore_ascii_case(name)
+                None
             }
-        }) {
+        };
+        if let Some(pin) = pin {
             matched.push(pin.clone());
         }
     }
     guidance::pin_triggers(&Value::Array(matched))
+}
+
+fn prompt_kept_exact(enhance: Option<&str>) -> bool {
+    enhance.is_some_and(|value| value.eq_ignore_ascii_case("off"))
 }
 
 fn prompt_arg(request: &GetPromptRequestParams) -> String {
@@ -570,9 +608,41 @@ impl FreyaMcp {
         &self,
         explicit: Option<&str>,
     ) -> Result<guidance::ResolvedTarget, McpError> {
-        let health = self.api.get_json("/v1/health").await.map_err(map_err)?;
-        let (worker, cloud) = guidance::health_flags(&health);
-        guidance::resolve_target(explicit, self.target, worker, cloud).map_err(map_err)
+        let trimmed = explicit.map(str::trim).filter(|s| !s.is_empty());
+        let explicit_pref = match trimmed {
+            Some(raw) => Some(TargetPref::parse(raw).map_err(map_err)?),
+            None => None,
+        };
+        // Auto is delegated to freya-api and does not need this read.
+        let consult_health = match explicit_pref {
+            Some(TargetPref::Auto) => false,
+            Some(_) => true,
+            None => self.target != TargetPref::Auto,
+        };
+        if !consult_health {
+            return guidance::resolve_target(explicit, self.target, true, true).map_err(map_err);
+        }
+        match self.api.get_json("/v1/health").await {
+            Ok(health) => {
+                let (worker, cloud) = guidance::health_flags(&health);
+                guidance::resolve_target(explicit, self.target, worker, cloud).map_err(map_err)
+            }
+            // An explicit local or cloud request can still be submitted. Omitted
+            // defaults need health to choose local versus the cloud fallback.
+            Err(_) if explicit_pref == Some(TargetPref::Local) => Ok(guidance::ResolvedTarget {
+                backend: "local".into(),
+                reason: "backend=local; health was unavailable, so readiness was not checked"
+                    .into(),
+                fallback: false,
+            }),
+            Err(_) if explicit_pref == Some(TargetPref::Cloud) => Ok(guidance::ResolvedTarget {
+                backend: "openrouter".into(),
+                reason: "backend=cloud; health was unavailable, so readiness was not checked"
+                    .into(),
+                fallback: false,
+            }),
+            Err(err) => Err(map_err(err)),
+        }
     }
 
     async fn studio_pins(&self) -> Result<Value, McpError> {
@@ -587,14 +657,28 @@ impl FreyaMcp {
         &self,
         explicit: Option<&[GenerateLora]>,
     ) -> Result<(Vec<Value>, Vec<String>), McpError> {
-        let pins = self.studio_pins().await?;
-        let loras = match explicit {
-            Some(items) => items.iter().map(lora_arg_json).collect(),
-            None => guidance::pins_to_loras(&pins),
-        };
-        // Triggers follow the LoRAs actually sent, including the implicit pin list.
-        let triggers = triggers_for_loras(&pins, &loras);
-        Ok((loras, triggers))
+        match explicit {
+            Some(items) => {
+                let loras: Vec<Value> = items.iter().map(lora_arg_json).collect();
+                // An empty list sends no pins and needs no trigger lookup.
+                if loras.is_empty() {
+                    return Ok((loras, Vec::new()));
+                }
+                // A nonempty explicit list does not require Studio. Triggers are
+                // added only when that read succeeds and the pin identity matches.
+                let triggers = match self.studio_pins().await {
+                    Ok(pins) => triggers_for_loras(&pins, &loras),
+                    Err(_) => Vec::new(),
+                };
+                Ok((loras, triggers))
+            }
+            None => {
+                let pins = self.studio_pins().await?;
+                let loras = guidance::pins_to_loras(&pins);
+                let triggers = triggers_for_loras(&pins, &loras);
+                Ok((loras, triggers))
+            }
+        }
     }
 
     #[tool(
@@ -614,7 +698,7 @@ impl FreyaMcp {
     }
 
     #[tool(
-        description = "Direct still render. Skips any interview — lock the subject first (see the guided_image prompt). Keep the user's subject words at the head of prompt. Omit backend to prefer the local worker when health.diffusionWorker is true; pass backend=cloud for OpenRouter. Explicit backend=local does not fall back. Omit loras to copy Studio pins. Include a pin's listed trigger word in the prompt; this tool also appends a missing pin trigger. To reproduce a gallery or community image, apply it first, then generate with enhance=off and the returned prompt unchanged. Example prompt: example-red-fox on a mossy log, soft morning light."
+        description = "Direct still render. Skips any interview — lock the subject first (see the guided_image prompt). Keep the user's subject words at the head of prompt. Omit backend to prefer the local worker when health.diffusionWorker is true; pass backend=cloud for OpenRouter. Explicit backend=local does not fall back. Omit loras to copy Studio pins. Include a pin's listed trigger word in the prompt; this tool also appends a missing pin trigger unless enhance=off. To reproduce a gallery or community image, apply it first, then generate with enhance=off and the returned prompt unchanged. Example prompt: example-red-fox on a mossy log, soft morning light."
     )]
     async fn generate_image(
         &self,
@@ -624,7 +708,11 @@ impl FreyaMcp {
             .resolve_generate_target(args.backend.as_deref())
             .await?;
         let (loras, triggers) = self.loras_for_generate(args.loras.as_deref()).await?;
-        let prompt = guidance::append_missing_triggers(&args.prompt, &triggers);
+        let prompt = if prompt_kept_exact(args.enhance.as_deref()) {
+            args.prompt.clone()
+        } else {
+            guidance::append_missing_triggers(&args.prompt, &triggers)
+        };
         let body = json!({
             "prompt": prompt,
             "negativePrompt": args.negative_prompt,
@@ -1609,6 +1697,23 @@ mod tests {
             "scale": 1.0
         })];
         assert!(triggers_for_loras(&pins, &other_path).is_empty());
+        let id_pins = json!([
+            {"name": "example-style-pin", "versionId": 11, "triggerWord": "example-trigger"},
+            {"name": "example-style-pin", "versionId": 22, "triggerWord": "example-other-trigger"}
+        ]);
+        let same_version =
+            vec![json!({"name": "example-style-pin", "versionId": 11, "scale": 1.0})];
+        assert_eq!(
+            triggers_for_loras(&id_pins, &same_version),
+            vec!["example-trigger".to_string()]
+        );
+        let other_version =
+            vec![json!({"name": "example-style-pin", "versionId": 33, "scale": 1.0})];
+        assert!(triggers_for_loras(&id_pins, &other_version).is_empty());
+        let ambiguous = vec![json!({"name": "example-style-pin", "scale": 1.0})];
+        assert!(triggers_for_loras(&id_pins, &ambiguous).is_empty());
+        assert!(!prompt_kept_exact(Some("on")));
+        assert!(prompt_kept_exact(Some("off")));
         let skipped = json!([
             {"name": "example-style-pin", "path": "loras/example-style-pin.safetensors", "triggerWord": "example-trigger"},
             {"name": "example-base", "path": "checkpoints/example-base.safetensors", "triggerWord": "example-base-trigger"}

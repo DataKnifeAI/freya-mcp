@@ -26,9 +26,10 @@ the result includes mcpTarget.
 When loras is omitted, generate copies Studio pinnedLoras (name, path, scale, \
 baseModel, ids). freya-api does not read a pin triggerWord on generate. If a \
 pin lists a trigger and the prompt does not already contain it, the prompt \
-gets that trigger appended. Style-pack triggers are injected by the API when \
-styleRef is set. Never send API keys. Pin LoRAs only; checkpoints use \
-worker_set_base_model.";
+gets that trigger appended, unless enhance=off, which leaves the prompt \
+unchanged. An explicit loras list, including [], does not require a Studio \
+read. Style-pack triggers are injected by the API when styleRef is set. \
+Never send API keys. Pin LoRAs only; checkpoints use worker_set_base_model.";
 
 pub const POLICY_ASK: &str = "\
 # When to ask vs proceed
@@ -91,7 +92,9 @@ the fox and say how the pin was used.
 override that list for one call. An empty `loras` array sends no pins.
 - Pin cards may store `triggerWord`. freya-api `/v1/generate` does not read \
 that field from `loras`. MCP appends a listed trigger to the prompt when it is \
-absent. If the card lists none, say so once. Do not invent a trigger.
+absent, unless enhance=off. A trigger is taken only from the pin that matches \
+the sent path, version id, or model id. A bare name is used only when exactly \
+one pin has that name. If the card lists none, say so once. Do not invent a trigger.
 - Style-pack `styleRef` triggers are injected by the API. Do not also duplicate \
 them unless the returned prompt dropped them.
 - If the pin's base family does not match the checkpoint, say so and offer a \
@@ -163,7 +166,7 @@ Guide a still image. You ask the questions; Freya tools only render.
 3. Call list_pins. If a pin conflicts with the subject, ask once (keep subject with the pin as style, switch subject, or unpin).
 4. If a slot is still open and would change the image, ask at most 3 questions. Otherwise state defaults and continue.
 5. Call generate_image with the subject words at the head of the prompt. Omit backend to prefer the local worker. Pass backend=cloud only when the user wants cloud.
-6. If a pin lists a trigger, include it in the prompt when it is not already there. generate_image also appends a missing pin trigger.
+6. If a pin lists a trigger, include it in the prompt when it is not already there. generate_image also appends a missing pin trigger unless enhance=off.
 7. Show the result. Do not start a new interview for lighting or pose.
 
 User request:
@@ -368,12 +371,15 @@ pub fn pins_to_loras(pins: &Value) -> Vec<Value> {
 }
 
 fn pin_to_lora(pin: &Value) -> Option<Value> {
+    let path = pin.get("path").and_then(|p| p.as_str()).unwrap_or("");
+    // Studio accepts a path-only card. LoraIn still requires a name, so use the file stem.
     let name = pin
         .get("name")
         .and_then(|n| n.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let path = pin.get("path").and_then(|p| p.as_str()).unwrap_or("");
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| path_stem(path))?;
     let path_l = path.to_ascii_lowercase();
     if path_l.starts_with("checkpoints/") || path_l.starts_with("vae/") {
         return None;
@@ -397,6 +403,23 @@ fn pin_to_lora(pin: &Value) -> Option<Value> {
         obj.insert("modelId".into(), json!(id));
     }
     Some(Value::Object(obj))
+}
+
+fn path_stem(path: &str) -> Option<String> {
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path).trim();
+    if file.is_empty() {
+        return None;
+    }
+    let stem = file
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(file)
+        .trim();
+    if stem.is_empty() {
+        None
+    } else {
+        Some(stem.to_string())
+    }
 }
 
 fn json_i64(v: Option<&Value>) -> Option<i64> {
@@ -610,6 +633,13 @@ mod tests {
         assert_eq!(loras[0]["name"], "example-style-pin");
         assert_eq!(loras[0]["scale"], 0.8);
         assert!(loras[0].get("triggerWord").is_none());
+        let path_only = pins_to_loras(&json!([{
+            "path": "loras/example-style-pin.safetensors",
+            "scale": 1.0
+        }]));
+        assert_eq!(path_only.len(), 1);
+        assert_eq!(path_only[0]["name"], "example-style-pin");
+        assert_eq!(path_only[0]["path"], "loras/example-style-pin.safetensors");
         assert_eq!(pin_triggers(&pins), vec!["example-trigger".to_string()]);
     }
 
