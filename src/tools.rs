@@ -510,8 +510,12 @@ fn triggers_for_loras(pins: &Value, loras: &[Value]) -> Vec<String> {
         if let Some(pin) = items.iter().find(|pin| {
             let pin_name = pin.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let pin_path = pin.get("path").and_then(|p| p.as_str()).unwrap_or("");
-            (!name.is_empty() && pin_name.eq_ignore_ascii_case(name))
-                || (!path.is_empty() && pin_path == path)
+            // An explicit path selects that file. Do not borrow another pin's trigger by name.
+            if !path.is_empty() {
+                pin_path == path
+            } else {
+                !name.is_empty() && pin_name.eq_ignore_ascii_case(name)
+            }
         }) {
             matched.push(pin.clone());
         }
@@ -1602,5 +1606,11 @@ mod tests {
             triggers_for_loras(&pins, &loras),
             vec!["example-trigger".to_string()]
         );
+        let other_path = vec![json!({
+            "name": "example-style-pin",
+            "path": "loras/example-style-pin-v2.safetensors",
+            "scale": 1.0
+        })];
+        assert!(triggers_for_loras(&pins, &other_path).is_empty());
     }
 }

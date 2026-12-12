@@ -133,7 +133,9 @@ freya-api `/v1/generate` uses the local worker only when `backend` is exactly \
 except: omitted or `auto` plus a non-empty `loras` list and a ready worker \
 selects local; GIF with omitted or `auto` uses the worker when it is up. Local \
 motion is a worker GIF. Cloud video stays on OpenRouter. An explicit `local` \
-request does not fall through to OpenRouter.
+request does not fall through to OpenRouter. MCP `generate_video` rejects \
+`modality=video` when the resolved target is local; omit modality or pass \
+`modality=gif` for local motion, and pass `backend=cloud` for video.
 
 MCP default when the tool omits `backend` and FREYA_MCP_GENERATE_BACKEND is \
 unset or `local`:
@@ -195,7 +197,7 @@ pub const PROMPT_VIDEO_ASSET: &str = "\
 Guide a video, GIF, icon, logo, or other asset.
 
 1. Lock the subject first. For GIF or video, the action is required; ask if it is missing. Duration and camera can default, and you should say the default.
-2. Local motion is a worker GIF. A request for video with backend=local still uses that GIF path. Pass backend=cloud for cloud video.
+2. Local motion is a worker GIF. With backend=local, omit modality or pass modality=gif. modality=video with backend=local is rejected. Pass backend=cloud for cloud video.
 3. Image-to-motion: keep the existing frame's subject. Prompt the motion and camera only.
 4. Icons and logos: default square and say so. Keep quoted text in the prompt. Do not invent a brand name.
 5. If the user mixed a still, a video, and a logo in one turn, do the first job and offer the others as choices.
