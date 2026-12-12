@@ -90,8 +90,10 @@ generate the knight while the user asked for the fox. If they dismiss, generate 
 the fox and say how the pin was used.
 - generate_image copies Studio pins when `loras` is omitted. That copy is the \
 list at generate time, which can differ from an earlier list_pins call. Pass \
-the reviewed pins in `loras` to bind that list. Pass `loras` to override the \
-list for one call. An empty `loras` array sends no pins.
+the reviewed pins in `loras` to bind that list, including a card that has only \
+`path`. A missing name is the file stem, the same derivation omitted `loras` \
+uses. Pass `loras` to override the list for one call. An empty `loras` array \
+sends no pins.
 - Pin cards may store `triggerWord`. freya-api `/v1/generate` does not read \
 that field from `loras`. MCP appends a listed trigger to the prompt when it is \
 absent, unless enhance=off. A trigger is taken only from the pin that matches \
@@ -167,8 +169,8 @@ Guide a still image. You ask the questions; Freya tools only render.
 2. Lock the subject from the user's words. If it is missing, ask once. Do not generate yet.
 3. Call list_pins. If a pin conflicts with the subject, ask once (keep subject with the pin as style, switch subject, or unpin).
 4. If a slot is still open and would change the image, ask at most 3 questions. Otherwise state defaults and continue.
-5. Call generate_image with the subject words at the head of the prompt. To use the pins just reviewed, pass them in loras; omitted loras copies the Studio list at generate time. Omit backend to prefer the local worker. Pass backend=cloud only when the user wants cloud.
-6. If a pin lists a trigger, include it in the prompt when it is not already there. generate_image also appends a missing pin trigger unless enhance=off.
+5. If a reviewed pin lists a trigger that is not already in the prompt, add it now, before generate_image. A Studio miss after list_pins skips the automatic append, so the prompt has to carry the trigger.
+6. Call generate_image with the subject words at the head of the prompt and those triggers already included. To use the pins just reviewed, pass them in loras; omitted loras copies the Studio list at generate time. Omit backend to prefer the local worker. Pass backend=cloud only when the user wants cloud. generate_image also appends a missing pin trigger unless enhance=off.
 7. Show the result. Do not start a new interview for lighting or pose.
 
 User request:
@@ -407,7 +409,7 @@ fn pin_to_lora(pin: &Value) -> Option<Value> {
     Some(Value::Object(obj))
 }
 
-fn path_stem(path: &str) -> Option<String> {
+pub(crate) fn path_stem(path: &str) -> Option<String> {
     let file = path.rsplit(['/', '\\']).next().unwrap_or(path).trim();
     if file.is_empty() {
         return None;

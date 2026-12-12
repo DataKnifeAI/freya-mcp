@@ -77,9 +77,10 @@ pub struct GenerateArgs {
     #[serde(default)]
     pub reuse_meta: Option<bool>,
     /// LoRA weights for this render. Omit to copy the Studio pin list at generate time.
-    /// Pass the reviewed pins to bind that list. Pass `[]` to send no pins.
-    /// Each item: `name`, optional `path`, `scale`, `baseModel`, `versionId`, `modelId`.
-    /// Do not put `triggerWord` here; freya-api ignores it. Include listed triggers in `prompt`.
+    /// Pass the reviewed pins to bind that list, including a path-only card. Pass `[]` to send no pins.
+    /// Each item needs `name`, or a `path` whose file stem supplies the name.
+    /// Optional `scale`, `baseModel`, `versionId`, `modelId`.
+    /// Do not put `triggerWord` here; freya-api ignores it. Include listed triggers in `prompt` before the call.
     #[serde(default)]
     pub loras: Option<Vec<GenerateLora>>,
 }
@@ -88,7 +89,9 @@ pub struct GenerateArgs {
 #[serde(rename_all = "camelCase")]
 pub struct GenerateLora {
     /// Pin or file label. Example: `example-style-pin`. Not the image subject.
-    pub name: String,
+    /// Omit when `path` is set; the file stem is the name.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Worker-relative path when known, e.g. `loras/example-style-pin.safetensors`.
     #[serde(default)]
     pub path: Option<String>,
@@ -296,7 +299,8 @@ pub struct VideoArgs {
     pub model: Option<String>,
     #[serde(default)]
     pub style_ref: Option<String>,
-    /// Omit to copy Studio pins onto the generate body. Pass `[]` for no pins.
+    /// Omit to copy Studio pins onto the generate body. Pass the reviewed pins to bind that list.
+    /// A path-only card uses the file stem as its name. Pass `[]` for no pins.
     #[serde(default)]
     pub loras: Option<Vec<GenerateLora>>,
 }
@@ -312,7 +316,9 @@ pub struct SeriesArgs {
     /// `local` | `cloud` | `openrouter` | `auto`. Omit to prefer local when the worker is reachable.
     #[serde(default)]
     pub backend: Option<String>,
-    /// Omit to copy Studio pins. Pass `[]` for no pins. `/v1/series` accepts the same lora objects as generate.
+    /// Omit to copy Studio pins. Pass the reviewed pins to bind that list.
+    /// A path-only card uses the file stem as its name. Pass `[]` for no pins.
+    /// `/v1/series` accepts the same lora objects as generate.
     #[serde(default)]
     pub loras: Option<Vec<GenerateLora>>,
 }
@@ -470,9 +476,24 @@ fn same_name(stored: &Value, query: &Value) -> bool {
     !a.is_empty() && a.eq_ignore_ascii_case(b)
 }
 
-fn lora_arg_json(lora: &GenerateLora) -> Value {
+fn resolved_lora_name(lora: &GenerateLora) -> Result<String, String> {
+    if let Some(name) = lora
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(name.to_string());
+    }
+    guidance::path_stem(lora.path.as_deref().unwrap_or("")).ok_or_else(|| {
+        "each lora needs a name, or a path whose file name can supply one".to_string()
+    })
+}
+
+fn lora_arg_json(lora: &GenerateLora) -> Result<Value, String> {
+    let name = resolved_lora_name(lora)?;
     let mut obj = serde_json::Map::new();
-    obj.insert("name".into(), json!(lora.name));
+    obj.insert("name".into(), json!(name));
     obj.insert("scale".into(), json!(lora.scale.unwrap_or(1.0)));
     if let Some(path) = lora
         .path
@@ -496,7 +517,7 @@ fn lora_arg_json(lora: &GenerateLora) -> Value {
     if let Some(id) = lora.model_id {
         obj.insert("modelId".into(), json!(id));
     }
-    Value::Object(obj)
+    Ok(Value::Object(obj))
 }
 
 fn json_id(value: Option<&Value>) -> Option<i64> {
@@ -660,7 +681,11 @@ impl FreyaMcp {
     ) -> Result<(Vec<Value>, Vec<String>), McpError> {
         match explicit {
             Some(items) => {
-                let loras: Vec<Value> = items.iter().map(lora_arg_json).collect();
+                let loras = items
+                    .iter()
+                    .map(lora_arg_json)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_err)?;
                 // An empty list sends no pins and needs no trigger lookup.
                 if loras.is_empty() {
                     return Ok((loras, Vec::new()));
@@ -1449,7 +1474,7 @@ impl FreyaMcp {
     }
 
     #[tool(
-        description = "List session LoRA pins, including triggerWord when the card stored one. Call before generate so you can keep the subject and include listed triggers. Pass the reviewed pins on generate if that list must be the one used; omitted loras copies the Studio list at generate time. Checkpoints are not pins. No secrets."
+        description = "List session LoRA pins, including triggerWord when the card stored one. Call before generate so you can put listed triggers in the prompt before the call. Pass the reviewed pins on generate to bind that list, including a path-only card; a missing name is the file stem. Omitted loras copies the Studio list at generate time. Checkpoints are not pins. No secrets."
     )]
     async fn list_pins(&self) -> Result<CallToolResult, McpError> {
         let studio = self.api.get_json("/v1/studio").await.map_err(map_err)?;
@@ -1677,8 +1702,45 @@ mod tests {
         let text = prompt_text("guided_image", "example-red-fox").unwrap();
         assert!(text.contains("example-red-fox"));
         assert!(text.contains("generate_image"));
+        let trigger_at = text
+            .find("add it now, before generate_image")
+            .expect("trigger step");
+        let call_at = text.find("Call generate_image").expect("generate call");
+        assert!(trigger_at < call_at);
         assert!(!text.to_ascii_lowercase().contains("/v1/chat"));
         assert!(prompt_text("missing", "").is_none());
+    }
+
+    #[test]
+    fn path_only_explicit_lora_uses_file_stem() {
+        let lora: GenerateLora = serde_json::from_value(json!({
+            "path": "loras/example-style-pin.safetensors",
+            "scale": 0.8,
+            "triggerWord": "example-trigger"
+        }))
+        .unwrap();
+        let sent = lora_arg_json(&lora).unwrap();
+        assert_eq!(sent["name"], "example-style-pin");
+        assert_eq!(sent["path"], "loras/example-style-pin.safetensors");
+        assert_eq!(sent["scale"], 0.8);
+        assert!(sent.get("triggerWord").is_none());
+
+        let named: GenerateLora = serde_json::from_value(json!({
+            "name": "kept-name",
+            "path": "loras/other.safetensors"
+        }))
+        .unwrap();
+        assert_eq!(lora_arg_json(&named).unwrap()["name"], "kept-name");
+
+        let blank: GenerateLora = serde_json::from_value(json!({
+            "name": "  ",
+            "path": "loras/example-style-pin.safetensors"
+        }))
+        .unwrap();
+        assert_eq!(lora_arg_json(&blank).unwrap()["name"], "example-style-pin");
+
+        let neither: GenerateLora = serde_json::from_value(json!({})).unwrap();
+        assert!(lora_arg_json(&neither).is_err());
     }
 
     #[test]
