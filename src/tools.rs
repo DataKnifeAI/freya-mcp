@@ -1,11 +1,17 @@
 //! MCP tools wrapping freya-api `/v1/*` routes.
 
 use crate::api::FreyaApiClient;
+use crate::guidance::{self, TargetPref};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, ProtocolVersion, ServerCapabilities, ServerConfig,
+    CallToolResult, ContentBlock, GetPromptRequestParams, GetPromptResponse, GetPromptResult,
+    Implementation, ListPromptsResult, ListResourcesResult, PaginatedRequestParams, Prompt,
+    PromptArgument, PromptMessage, ProtocolVersion, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, Role, ServerCapabilities,
+    ServerConfig,
 };
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -23,6 +29,7 @@ fn map_err(err: impl std::fmt::Display) -> McpError {
 #[derive(Clone)]
 pub struct FreyaMcp {
     api: Arc<FreyaApiClient>,
+    target: TargetPref,
     #[allow(dead_code)] // read by #[tool_handler] macro
     tool_router: ToolRouter<Self>,
 }
@@ -30,20 +37,26 @@ pub struct FreyaMcp {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerateArgs {
-    /// Image prompt (natural language).
+    /// Scene prompt. Keep the user's subject words at the start, e.g. `example-red-fox on a mossy log`.
+    /// Do not replace the subject with a pin name or a complaint.
     pub prompt: String,
+    /// Short avoid-list for local stills. Omit on cloud if the backend ignores negatives.
     #[serde(default)]
     pub negative_prompt: Option<String>,
-    /// `auto` | `on` | `off` | `prompt-prose` | `prompt-sd`
+    /// `auto` | `on` | `off` | `prompt-prose` | `prompt-sd`. Use `off` to keep the user's exact words.
     #[serde(default)]
     pub enhance: Option<String>,
-    /// `openrouter` | `local` | `auto`
+    /// `local` | `cloud` | `openrouter` | `auto`. Omit to prefer the local worker when it is reachable.
+    /// Explicit `local` does not fall back to cloud. See freya://policy/generation-target.
     #[serde(default)]
     pub backend: Option<String>,
+    /// Model id only, never an API key. Omit on local so the worker uses its active checkpoint.
     #[serde(default)]
     pub model: Option<String>,
+    /// Style pack id from list_styles. The API may inject that pack's trigger words.
     #[serde(default)]
     pub style_ref: Option<String>,
+    /// Pixel size such as `1024x1024`. Stills default toward square when omitted.
     #[serde(default)]
     pub size: Option<String>,
     #[serde(default)]
@@ -52,15 +65,41 @@ pub struct GenerateArgs {
     pub steps: Option<u32>,
     #[serde(default)]
     pub cfg: Option<f64>,
+    /// Sampler name, such as `Euler a`. Local worker only.
     #[serde(default)]
     pub sampler: Option<String>,
     #[serde(default)]
     pub clip_skip: Option<u32>,
+    /// Image count. Omit for 1. Do not pass a huge count.
     #[serde(default)]
     pub quantity: Option<u32>,
-    /// Use the last gallery sidecar (sampler, cfg, steps, clip skip, seed).
+    /// Use the last gallery sidecar (sampler, cfg, steps, clip skip, seed). Useful when iterating.
     #[serde(default)]
     pub reuse_meta: Option<bool>,
+    /// LoRA weights for this render. Omit to copy Studio pins. Pass `[]` to send no pins.
+    /// Each item: `name`, optional `path`, `scale`, `baseModel`, `versionId`, `modelId`.
+    /// Do not put `triggerWord` here; freya-api ignores it. Include listed triggers in `prompt`.
+    #[serde(default)]
+    pub loras: Option<Vec<GenerateLora>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerateLora {
+    /// Pin or file label. Example: `example-style-pin`. Not the image subject.
+    pub name: String,
+    /// Worker-relative path when known, e.g. `loras/example-style-pin.safetensors`.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Weight. Default 1.
+    #[serde(default)]
+    pub scale: Option<f64>,
+    #[serde(default)]
+    pub base_model: Option<String>,
+    #[serde(default)]
+    pub version_id: Option<i64>,
+    #[serde(default)]
+    pub model_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -239,13 +278,16 @@ pub struct SetBaseModelArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct VideoArgs {
+    /// Motion prompt. Name the action. Keep an existing frame's subject; do not invent a new one.
+    /// Example: `example-red-fox runs left to right, camera locked`.
     pub prompt: String,
-    /// `gif` or `video`.
+    /// `gif` or `video`. Omit to default gif on local and video on cloud. Local video is rejected.
     #[serde(default)]
     pub modality: Option<String>,
+    /// Seconds. Omit to let the API default (about 4 for GIF, 5 for video).
     #[serde(default)]
     pub duration: Option<i64>,
-    /// `openrouter` | `local` | `cloud` | `auto`
+    /// `local` | `cloud` | `openrouter` | `auto`. Omit to prefer local when the worker is reachable.
     #[serde(default)]
     pub backend: Option<String>,
     /// Model id only, never an API key.
@@ -253,17 +295,25 @@ pub struct VideoArgs {
     pub model: Option<String>,
     #[serde(default)]
     pub style_ref: Option<String>,
+    /// Omit to copy Studio pins onto the generate body. Pass `[]` for no pins.
+    #[serde(default)]
+    pub loras: Option<Vec<GenerateLora>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SeriesArgs {
+    /// Shared brief for a short still batch. Include the subject and the keep-list.
+    /// Example: `four stills of example-red-fox, same fox, different weather`.
     pub goal: String,
     #[serde(default)]
     pub style_ref: Option<String>,
-    /// `openrouter` | `local` | `cloud` | `auto`
+    /// `local` | `cloud` | `openrouter` | `auto`. Omit to prefer local when the worker is reachable.
     #[serde(default)]
     pub backend: Option<String>,
+    /// Omit to copy Studio pins. Pass `[]` for no pins. `/v1/series` accepts the same lora objects as generate.
+    #[serde(default)]
+    pub loras: Option<Vec<GenerateLora>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -419,6 +469,75 @@ fn same_name(stored: &Value, query: &Value) -> bool {
     !a.is_empty() && a.eq_ignore_ascii_case(b)
 }
 
+fn lora_arg_json(lora: &GenerateLora) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("name".into(), json!(lora.name));
+    obj.insert("scale".into(), json!(lora.scale.unwrap_or(1.0)));
+    if let Some(path) = lora
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("path".into(), json!(path));
+    }
+    if let Some(base) = lora
+        .base_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("baseModel".into(), json!(base));
+    }
+    if let Some(id) = lora.version_id {
+        obj.insert("versionId".into(), json!(id));
+    }
+    if let Some(id) = lora.model_id {
+        obj.insert("modelId".into(), json!(id));
+    }
+    Value::Object(obj)
+}
+
+/// Triggers from Studio pins that match the loras being sent.
+fn triggers_for_loras(pins: &Value, loras: &[Value]) -> Vec<String> {
+    let Some(items) = pins.as_array() else {
+        return Vec::new();
+    };
+    let mut matched = Vec::new();
+    for lora in loras {
+        let name = lora.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        let path = lora.get("path").and_then(|p| p.as_str()).unwrap_or("");
+        if let Some(pin) = items.iter().find(|pin| {
+            let pin_name = pin.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let pin_path = pin.get("path").and_then(|p| p.as_str()).unwrap_or("");
+            (!name.is_empty() && pin_name.eq_ignore_ascii_case(name))
+                || (!path.is_empty() && pin_path == path)
+        }) {
+            matched.push(pin.clone());
+        }
+    }
+    guidance::pin_triggers(&Value::Array(matched))
+}
+
+fn prompt_arg(request: &GetPromptRequestParams) -> String {
+    request
+        .arguments
+        .as_ref()
+        .and_then(|args| args.get("request"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn request_prompt_arg() -> PromptArgument {
+    PromptArgument::new("request")
+        .with_description(
+            "The user's request, in their words. Example: example-red-fox on a mossy log.",
+        )
+        .with_required(false)
+}
+
 fn asset_card_json(args: &AssetCardArgs) -> Value {
     json!({
         "id": args.id,
@@ -435,37 +554,81 @@ fn asset_card_json(args: &AssetCardArgs) -> Value {
 
 #[tool_router]
 impl FreyaMcp {
-    pub fn new(api: Arc<FreyaApiClient>) -> Self {
+    pub fn new(api: Arc<FreyaApiClient>, target: TargetPref) -> Self {
         Self {
             api,
+            target,
             tool_router: Self::tool_router(),
         }
     }
 
-    #[tool(description = "Freya API health summary (OpenRouter / Civitai / worker flags)")]
+    async fn resolve_generate_target(
+        &self,
+        explicit: Option<&str>,
+    ) -> Result<guidance::ResolvedTarget, McpError> {
+        let health = self.api.get_json("/v1/health").await.map_err(map_err)?;
+        let (worker, cloud) = guidance::health_flags(&health);
+        guidance::resolve_target(explicit, self.target, worker, cloud).map_err(map_err)
+    }
+
+    async fn studio_pins(&self) -> Result<Value, McpError> {
+        let studio = self.api.get_json("/v1/studio").await.map_err(map_err)?;
+        Ok(studio
+            .get("pinnedLoras")
+            .cloned()
+            .unwrap_or_else(|| json!([])))
+    }
+
+    async fn loras_for_generate(
+        &self,
+        explicit: Option<&[GenerateLora]>,
+    ) -> Result<(Vec<Value>, Vec<String>), McpError> {
+        let pins = self.studio_pins().await?;
+        let loras = match explicit {
+            Some(items) => items.iter().map(lora_arg_json).collect(),
+            None => guidance::pins_to_loras(&pins),
+        };
+        let triggers = if explicit.is_some() {
+            triggers_for_loras(&pins, &loras)
+        } else {
+            guidance::pin_triggers(&pins)
+        };
+        Ok((loras, triggers))
+    }
+
+    #[tool(
+        description = "Health flags: openRouter, civitai, diffusionWorker (worker reachable), workerConfigured. Call this before choosing a generation target. Does not generate."
+    )]
     async fn health(&self) -> Result<CallToolResult, McpError> {
         let v = self.api.get_json("/v1/health").await.map_err(map_err)?;
         json_ok(v)
     }
 
-    #[tool(description = "Freya settings summary (models, flags; never returns secret values)")]
+    #[tool(
+        description = "Settings summary: model ids and flags. Never returns secret values. Does not change generation."
+    )]
     async fn settings(&self) -> Result<CallToolResult, McpError> {
         let v = self.api.get_json("/v1/settings").await.map_err(map_err)?;
         json_ok(v)
     }
 
     #[tool(
-        description = "Generate an image via Freya (OpenRouter by default, or local worker when backend=local). To reproduce a Civitai or gallery image, call apply_community_generation or apply_gallery_artifact first, then generate with enhance=off and the exact prompt — do not paraphrase."
+        description = "Direct still render. Skips any interview — lock the subject first (see the guided_image prompt). Keep the user's subject words at the head of prompt. Omit backend to prefer the local worker when health.diffusionWorker is true; pass backend=cloud for OpenRouter. Explicit backend=local does not fall back. Omit loras to copy Studio pins. Include a pin's listed trigger word in the prompt; this tool also appends a missing pin trigger. To reproduce a gallery or community image, apply it first, then generate with enhance=off and the returned prompt unchanged. Example prompt: example-red-fox on a mossy log, soft morning light."
     )]
     async fn generate_image(
         &self,
         Parameters(args): Parameters<GenerateArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let target = self
+            .resolve_generate_target(args.backend.as_deref())
+            .await?;
+        let (loras, triggers) = self.loras_for_generate(args.loras.as_deref()).await?;
+        let prompt = guidance::append_missing_triggers(&args.prompt, &triggers);
         let body = json!({
-            "prompt": args.prompt,
+            "prompt": prompt,
             "negativePrompt": args.negative_prompt,
             "enhance": args.enhance,
-            "backend": args.backend,
+            "backend": target.backend,
             "model": args.model,
             "styleRef": args.style_ref,
             "size": args.size,
@@ -476,6 +639,7 @@ impl FreyaMcp {
             "clipSkip": args.clip_skip,
             "quantity": args.quantity,
             "reuseMeta": args.reuse_meta,
+            "loras": loras,
             "persistMeta": args.sampler.is_some()
                 || args.cfg.is_some()
                 || args.steps.is_some()
@@ -489,10 +653,12 @@ impl FreyaMcp {
             .post_json("/v1/generate", &body)
             .await
             .map_err(map_err)?;
-        json_ok(v)
+        json_ok(guidance::attach_target_note(v, &target))
     }
 
-    #[tool(description = "List Freya gallery artifacts (newest first)")]
+    #[tool(
+        description = "List gallery artifacts, newest first. Use an id with gallery_get before iterating on a prior image."
+    )]
     async fn gallery_list(&self) -> Result<CallToolResult, McpError> {
         let v = self.api.get_json("/v1/gallery").await.map_err(map_err)?;
         json_ok(v)
@@ -596,7 +762,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "Diffusion worker stats/status via Freya API")]
+    #[tool(
+        description = "Local worker stats: reachable, VRAM, loaded model. Use when backend=local fails or the worker may be down. Does not start the worker."
+    )]
     async fn worker_stats(&self) -> Result<CallToolResult, McpError> {
         let v = self
             .api
@@ -606,7 +774,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "List local checkpoints on the diffusion worker")]
+    #[tool(
+        description = "List checkpoints installed on the local worker. A checkpoint is the base model, not a pin."
+    )]
     async fn worker_checkpoints(&self) -> Result<CallToolResult, McpError> {
         let v = self
             .api
@@ -616,7 +786,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "Read the worker's active base checkpoint / base model")]
+    #[tool(
+        description = "Read the worker's active checkpoint. Compare its base family with a pin before a local generate."
+    )]
     async fn worker_get_base_model(&self) -> Result<CallToolResult, McpError> {
         let v = self
             .api
@@ -626,7 +798,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "Set the worker's active base checkpoint (Worker tab)")]
+    #[tool(
+        description = "Set the worker's active checkpoint. Use a worker path such as checkpoints/example-base.safetensors. This is not pin_lora."
+    )]
     async fn worker_set_base_model(
         &self,
         Parameters(args): Parameters<SetBaseModelArgs>,
@@ -643,14 +817,16 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "List available Freya models (OpenRouter + local discovery)")]
+    #[tool(
+        description = "List image, video, and local models. Pass a model id to generate, never a key. Local generates usually omit model and use the active checkpoint."
+    )]
     async fn models(&self) -> Result<CallToolResult, McpError> {
         let v = self.api.get_json("/v1/models").await.map_err(map_err)?;
         json_ok(v)
     }
 
     #[tool(
-        description = "List Freya style packs (id / displayName / tags); pass styleRef to generate_image)"
+        description = "List style packs (id, displayName, tags). Pass a chosen id as styleRef on generate_image. Does not generate. The API may inject that pack's trigger words."
     )]
     async fn list_styles(&self) -> Result<CallToolResult, McpError> {
         let v = self.api.get_json("/v1/styles").await.map_err(map_err)?;
@@ -658,47 +834,65 @@ impl FreyaMcp {
     }
 
     #[tool(
-        description = "Generate a gif or video (modality gif|video). Model id only, never a key."
+        description = "Direct GIF or video render. Ask for the action before calling if it is missing. Omit modality: local targets default to gif, cloud targets default to video. modality=video with a local target is rejected; pass modality=gif or backend=cloud. Omit backend to prefer local when the worker is reachable. Omit loras to copy Studio pins. See the video_or_asset prompt. Example: example-red-fox runs left to right, camera locked."
     )]
     async fn generate_video(
         &self,
         Parameters(args): Parameters<VideoArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let target = self
+            .resolve_generate_target(args.backend.as_deref())
+            .await?;
+        let modality = guidance::motion_modality(args.modality.as_deref(), &target.backend)
+            .map_err(map_err)?;
+        let (loras, triggers) = self.loras_for_generate(args.loras.as_deref()).await?;
+        let prompt = guidance::append_missing_triggers(&args.prompt, &triggers);
         let body = json!({
-            "prompt": args.prompt,
-            "modality": args.modality.unwrap_or_else(|| "video".into()),
+            "prompt": prompt,
+            "modality": modality,
             "duration": args.duration,
-            "backend": args.backend,
+            "backend": target.backend,
             "model": args.model,
             "styleRef": args.style_ref,
+            "loras": loras,
         });
         let v = self
             .api
             .post_json("/v1/generate", &body)
             .await
             .map_err(map_err)?;
-        json_ok(v)
+        json_ok(guidance::attach_target_note(v, &target))
     }
 
-    #[tool(description = "Generate a short series of stills for one goal")]
+    #[tool(
+        description = "Direct short still series from one goal. Lock count and the shared keep-list before calling. Omit backend to prefer local when the worker is reachable. Omit loras to copy Studio pins. For panel-by-panel control, call generate_image once per still instead. See the series prompt."
+    )]
     async fn generate_series(
         &self,
         Parameters(args): Parameters<SeriesArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let target = self
+            .resolve_generate_target(args.backend.as_deref())
+            .await?;
+        let (loras, triggers) = self.loras_for_generate(args.loras.as_deref()).await?;
+        let goal = guidance::append_missing_triggers(&args.goal, &triggers);
         let body = json!({
-            "goal": args.goal,
+            "goal": goal,
             "styleRef": args.style_ref,
-            "backend": args.backend,
+            "backend": target.backend,
+            "loras": loras,
         });
         let v = self
             .api
             .post_json("/v1/series", &body)
             .await
             .map_err(map_err)?;
-        json_ok(v)
+        json_ok(guidance::attach_target_note(v, &target))
     }
 
-    #[tool(description = "Enqueue a Civitai install (downloadUrl or versionId, plus destPath)")]
+    #[tool(
+        description = "Enqueue a worker download. Need destPath plus downloadUrl or versionId. Does not pin. After the job finishes, pin_lora if the user wants it on the next generate."
+    )]
     async fn civitai_install(
         &self,
         Parameters(args): Parameters<InstallArgs>,
@@ -721,7 +915,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "List Civitai download jobs on the worker")]
+    #[tool(
+        description = "List download jobs. Poll until the install finishes before pinning a file that was not installed yet."
+    )]
     async fn civitai_jobs(&self) -> Result<CallToolResult, McpError> {
         let v = self
             .api
@@ -731,7 +927,7 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "Cancel one queued or active Civitai download by jobId")]
+    #[tool(description = "Cancel one queued or active download by jobId from civitai_jobs.")]
     async fn civitai_cancel_job(
         &self,
         Parameters(args): Parameters<JobIdArgs>,
@@ -760,7 +956,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "List installed LoRAs, checkpoints, embeddings, and VAEs")]
+    #[tool(
+        description = "List files already on the worker. Prefer an installed match before downloading. Does not pin."
+    )]
     async fn list_installed(&self) -> Result<CallToolResult, McpError> {
         let v = self
             .api
@@ -770,7 +968,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "Delete one installed worker file by relative path")]
+    #[tool(
+        description = "Delete one installed worker file by relative path. Only when the user asked to remove it."
+    )]
     async fn delete_installed(
         &self,
         Parameters(args): Parameters<AssetPathArgs>,
@@ -819,14 +1019,16 @@ impl FreyaMcp {
     }
 
     #[tool(
-        description = "Read Studio favorites, LoRA pins, backend, video pin, and mode. No secrets."
+        description = "Read Studio favorites, pins, composer backend, video pin, and mode. Composer backend is not the MCP generate default. No secrets."
     )]
     async fn studio(&self) -> Result<CallToolResult, McpError> {
         let v = self.api.get_json("/v1/studio").await.map_err(map_err)?;
         json_ok(v)
     }
 
-    #[tool(description = "Favorite a Civitai or installed asset card (not a secret)")]
+    #[tool(
+        description = "Favorite an asset card. Favorites are not generate pins. Use pin_lora to affect the next render."
+    )]
     async fn favorite_asset(
         &self,
         Parameters(args): Parameters<AssetCardArgs>,
@@ -835,7 +1037,7 @@ impl FreyaMcp {
             .await
     }
 
-    #[tool(description = "Remove an asset from favorites by id, path, or name")]
+    #[tool(description = "Remove a favorite by id, path, or name. Does not unpin a LoRA.")]
     async fn unfavorite_asset(
         &self,
         Parameters(args): Parameters<AssetCardArgs>,
@@ -844,7 +1046,9 @@ impl FreyaMcp {
             .await
     }
 
-    #[tool(description = "Pin a LoRA or embedding for the session. Checkpoints are rejected.")]
+    #[tool(
+        description = "Pin a LoRA or embedding for later generates. Include triggerWord from the lookup card when it lists one. Checkpoints cannot be pinned; use worker_set_base_model. A pin is a resource, not the subject. generate_image copies pins when loras is omitted."
+    )]
     async fn pin_lora(
         &self,
         Parameters(args): Parameters<AssetCardArgs>,
@@ -853,7 +1057,9 @@ impl FreyaMcp {
             .await
     }
 
-    #[tool(description = "Unpin a session LoRA by id, path, or name")]
+    #[tool(
+        description = "Unpin by id, path, or name. The next generate omits that pin unless the caller passes it in loras."
+    )]
     async fn unpin_lora(
         &self,
         Parameters(args): Parameters<AssetCardArgs>,
@@ -862,7 +1068,9 @@ impl FreyaMcp {
             .await
     }
 
-    #[tool(description = "Set Auto cost tier: low, medium, high, or max")]
+    #[tool(
+        description = "Set Auto cost tier: low, medium, high, or max. This affects API model fallbacks, not the local vs cloud choice."
+    )]
     async fn set_cost_tier(
         &self,
         Parameters(args): Parameters<CostTierArgs>,
@@ -910,7 +1118,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "Set alignment, Show NSFW (allowNsfwLocal), and/or instruction tone")]
+    #[tool(
+        description = "Set model alignment, Show NSFW (allowNsfwLocal), and instruction tone. Does not generate."
+    )]
     async fn set_alignment(
         &self,
         Parameters(args): Parameters<AlignmentArgs>,
@@ -1016,7 +1226,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "Set the composer backend to cloud or local")]
+    #[tool(
+        description = "Store Studio's composer preference as cloud or local. This does not change the MCP generate default. Generate tools use the tool backend argument, then FREYA_MCP_GENERATE_BACKEND, then local-when-reachable."
+    )]
     async fn set_generate_backend(
         &self,
         Parameters(args): Parameters<BackendArgs>,
@@ -1029,7 +1241,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "Set Plan / Auto / YOLO")]
+    #[tool(
+        description = "Store Studio Plan / Auto / YOLO. MCP generate tools do not read this mode. The calling agent decides when to generate."
+    )]
     async fn set_automation_mode(
         &self,
         Parameters(args): Parameters<ModeArgs>,
@@ -1042,7 +1256,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "Pin agent, router, image, and/or video model ids. Never pass API keys.")]
+    #[tool(
+        description = "Pin chat, router, image, and/or video model ids. Never pass API keys. Local stills ignore cloud image ids and use the worker checkpoint."
+    )]
     async fn set_model_pins(
         &self,
         Parameters(args): Parameters<ModelPinArgs>,
@@ -1080,7 +1296,9 @@ impl FreyaMcp {
         json_ok(out)
     }
 
-    #[tool(description = "Start the local diffusion worker container or unit")]
+    #[tool(
+        description = "Start the local worker. Call health afterward and wait until diffusionWorker is true before backend=local."
+    )]
     async fn worker_start(&self) -> Result<CallToolResult, McpError> {
         let v = self
             .api
@@ -1090,7 +1308,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "Stop the local diffusion worker container or unit")]
+    #[tool(
+        description = "Stop the local worker. Later default generates fall back to cloud when OpenRouter is configured."
+    )]
     async fn worker_stop(&self) -> Result<CallToolResult, McpError> {
         let v = self
             .api
@@ -1126,7 +1346,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "List favorited asset cards. No secrets.")]
+    #[tool(
+        description = "List favorite cards. Favorites are not applied on generate. Pins are list_pins."
+    )]
     async fn list_favorites(&self) -> Result<CallToolResult, McpError> {
         let studio = self.api.get_json("/v1/studio").await.map_err(map_err)?;
         let favorites = studio
@@ -1136,7 +1358,9 @@ impl FreyaMcp {
         json_ok(json!({ "favorites": favorites }))
     }
 
-    #[tool(description = "List session LoRA pins. Checkpoints are not pins. No secrets.")]
+    #[tool(
+        description = "List session LoRA pins, including triggerWord when the card stored one. Call before generate so you can keep the subject and include listed triggers. Checkpoints are not pins. No secrets."
+    )]
     async fn list_pins(&self) -> Result<CallToolResult, McpError> {
         let studio = self.api.get_json("/v1/studio").await.map_err(map_err)?;
         let pins = studio
@@ -1146,7 +1370,9 @@ impl FreyaMcp {
         json_ok(json!({ "pinnedLoras": pins }))
     }
 
-    #[tool(description = "List local LoRAs on the diffusion worker")]
+    #[tool(
+        description = "List LoRA files on the worker. A file must be installed before a local generate can apply it."
+    )]
     async fn list_loras(&self) -> Result<CallToolResult, McpError> {
         let v = self
             .api
@@ -1180,7 +1406,9 @@ impl FreyaMcp {
         }
     }
 
-    #[tool(description = "Propose alternative scene ideas. Does not generate an image.")]
+    #[tool(
+        description = "Suggest scene ideas for an optional topic. Does not generate. Use after the subject is known, as optional chips, not as a replacement subject."
+    )]
     async fn suggest_ideas(
         &self,
         Parameters(args): Parameters<TopicArgs>,
@@ -1198,7 +1426,7 @@ impl FreyaMcp {
     }
 
     #[tool(
-        description = "Auto sentinels and resolved agent/router/image/video defaults. No API keys."
+        description = "Resolved agent, router, image, and video defaults. No API keys. Does not choose local vs cloud; that is the generate backend argument."
     )]
     async fn get_route_defaults(&self) -> Result<CallToolResult, McpError> {
         let v = self
@@ -1209,7 +1437,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "OpenRouter key spend / credits snapshot (GET /v1/metrics/openrouter)")]
+    #[tool(
+        description = "Cloud spend snapshot. No key material. Use before a cloud batch if the user asked about cost."
+    )]
     async fn openrouter_metrics(&self) -> Result<CallToolResult, McpError> {
         let v = self
             .api
@@ -1220,24 +1450,157 @@ impl FreyaMcp {
     }
 }
 
+fn listed_prompts() -> Vec<Prompt> {
+    let arg = Some(vec![request_prompt_arg()]);
+    vec![
+        Prompt::new(
+            "guided_image",
+            Some("Guide a still: ask only for open slots, keep the subject, then generate_image."),
+            arg.clone(),
+        ),
+        Prompt::new(
+            "series",
+            Some("Guide a set of stills: lock count and a keep-list, then generate_series or one still per panel."),
+            arg.clone(),
+        ),
+        Prompt::new(
+            "iterate_refine",
+            Some("Change one named slot on the last image. Do not open a new interview."),
+            arg.clone(),
+        ),
+        Prompt::new(
+            "video_or_asset",
+            Some("Guide GIF, video, icon, or logo requests. Local motion is a worker GIF."),
+            arg,
+        ),
+    ]
+}
+
+fn prompt_text(name: &str, request: &str) -> Option<String> {
+    let head = match name {
+        "guided_image" => guidance::PROMPT_GUIDED_IMAGE,
+        "series" => guidance::PROMPT_SERIES,
+        "iterate_refine" => guidance::PROMPT_ITERATE,
+        "video_or_asset" => guidance::PROMPT_VIDEO_ASSET,
+        _ => return None,
+    };
+    if request.is_empty() {
+        Some(format!(
+            "{head}(none given yet — ask for the subject if it is missing)"
+        ))
+    } else {
+        Some(format!("{head}{request}"))
+    }
+}
+
 #[tool_handler]
 impl ServerHandler for FreyaMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
             ServerCapabilities::builder()
                 .enable_tools()
+                .enable_prompts()
+                .enable_resources()
                 .build(),
         )
         .with_server_info(Implementation::new("freya-mcp", env!("CARGO_PKG_VERSION")))
         .with_protocol_version(ProtocolVersion::V_2025_03_26)
-        .with_instructions(
-            "Freya image studio MCP. Tools proxy freya-api for generate, gallery, Civitai \
-             install/jobs, installed assets, favorites, LoRA pins, cost/privacy/alignment, \
-             cloud vs local, generation meta (sampler/cfg/steps/clip skip/seed), and model id pins. \
-             Never read or set API keys, tokens, or passwords. \
-             gallery_download returns the URL the UI saves; it does not return image bytes. \
-             Pin LoRAs only — checkpoints use worker_set_base_model. Do not change the worker host URL."
-                .to_string(),
-        )
+        .with_instructions(guidance::SERVER_INSTRUCTIONS.to_string())
+    }
+
+    fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListPromptsResult, McpError>> + Send + '_ {
+        std::future::ready(Ok(ListPromptsResult::with_all_items(listed_prompts())))
+    }
+
+    fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<GetPromptResponse, McpError>> + Send + '_ {
+        let text = prompt_text(&request.name, &prompt_arg(&request));
+        std::future::ready(match text {
+            Some(body) => {
+                Ok(GetPromptResult::new(vec![PromptMessage::new_text(Role::User, body)]).into())
+            }
+            None => Err(McpError::invalid_params(
+                format!("unknown prompt: {}", request.name),
+                None,
+            )),
+        })
+    }
+
+    fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ListResourcesResult, McpError>> + Send + '_ {
+        let resources = guidance::resource_catalog()
+            .iter()
+            .map(|(uri, name, title, body)| {
+                Resource::new(*uri, *name)
+                    .with_title(*title)
+                    .with_description(*title)
+                    .with_mime_type("text/markdown")
+                    .with_size(body.len() as u64)
+            })
+            .collect();
+        std::future::ready(Ok(ListResourcesResult::with_all_items(resources)))
+    }
+
+    fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> impl std::future::Future<Output = Result<ReadResourceResponse, McpError>> + Send + '_ {
+        std::future::ready(match guidance::resource_body(&request.uri) {
+            Some(body) => {
+                Ok(ReadResourceResult::new(vec![ResourceContents::text(body, request.uri)]).into())
+            }
+            None => Err(McpError::resource_not_found(
+                format!("unknown resource: {}", request.uri),
+                None,
+            )),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompts_teach_the_harness_without_a_chat_tool() {
+        let names: Vec<_> = listed_prompts().into_iter().map(|p| p.name).collect();
+        assert_eq!(
+            names,
+            vec![
+                "guided_image".to_string(),
+                "series".into(),
+                "iterate_refine".into(),
+                "video_or_asset".into()
+            ]
+        );
+        let text = prompt_text("guided_image", "example-red-fox").unwrap();
+        assert!(text.contains("example-red-fox"));
+        assert!(text.contains("generate_image"));
+        assert!(!text.to_ascii_lowercase().contains("/v1/chat"));
+        assert!(prompt_text("missing", "").is_none());
+    }
+
+    #[test]
+    fn explicit_loras_pick_matching_pin_triggers() {
+        let pins = json!([
+            {"name": "example-style-pin", "path": "loras/example-style-pin.safetensors", "triggerWord": "example-trigger"},
+            {"name": "example-other-pin", "triggerWord": "example-other-trigger"}
+        ]);
+        let loras = vec![json!({"name": "example-style-pin", "scale": 1.0})];
+        assert_eq!(
+            triggers_for_loras(&pins, &loras),
+            vec!["example-trigger".to_string()]
+        );
     }
 }

@@ -1,6 +1,7 @@
 //! Freya MCP server — Streamable HTTP at `/mcp`, proxying freya-api `/v1/*`.
 
 mod api;
+mod guidance;
 mod tools;
 
 use anyhow::Context;
@@ -48,6 +49,13 @@ struct Args {
     /// Empty or `*` means loopback only. It does not disable the check.
     #[arg(long, env = "FREYA_MCP_ALLOWED_HOSTS", default_value = "")]
     allowed_hosts: String,
+
+    /// Default generation target when a generate tool omits `backend`.
+    /// `local` (default) prefers the worker when `/v1/health` reports it reachable,
+    /// then falls back to cloud. `cloud` / `openrouter` prefer OpenRouter.
+    /// `auto` sends `backend=auto` and lets freya-api choose.
+    #[arg(long, env = "FREYA_MCP_GENERATE_BACKEND", default_value = "local")]
+    generate_backend: String,
 }
 
 #[tokio::main]
@@ -60,6 +68,8 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = Args::parse();
+    let target = crate::guidance::TargetPref::parse(&args.generate_backend)
+        .map_err(|e| anyhow::anyhow!("FREYA_MCP_GENERATE_BACKEND: {e}"))?;
     let api = FreyaApiClient::new(&args.api_url, &args.api_token)?;
     let api = Arc::new(api);
 
@@ -82,7 +92,7 @@ async fn main() -> anyhow::Result<()> {
 
     let api_for_factory = api.clone();
     let mcp = StreamableHttpService::new(
-        move || Ok(FreyaMcp::new(api_for_factory.clone())),
+        move || Ok(FreyaMcp::new(api_for_factory.clone(), target)),
         LocalSessionManager::default().into(),
         config,
     );
@@ -193,11 +203,8 @@ mod tests {
         );
         // A star in a real list does not open the check or drop the Ingress host.
         assert_eq!(
-            parse_allowed_hosts("freya.dataknife.net, freya-mcp.freya.svc, *"),
-            vec![
-                "freya.dataknife.net".to_string(),
-                "freya-mcp.freya.svc".into()
-            ]
+            parse_allowed_hosts("mcp.example, freya-mcp.freya.svc, *"),
+            vec!["mcp.example".to_string(), "freya-mcp.freya.svc".into()]
         );
     }
 }
