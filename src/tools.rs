@@ -1828,6 +1828,16 @@ mod tests {
 
         let neither: GenerateLora = serde_json::from_value(json!({})).unwrap();
         assert!(lora_arg_json(&neither).is_err());
+
+        if !cfg!(windows) {
+            let backslash: GenerateLora = serde_json::from_value(json!({
+                "path": "loras/weird\\name.safetensors"
+            }))
+            .unwrap();
+            let sent = lora_arg_json(&backslash).unwrap();
+            assert_eq!(sent["name"], "weird\\name");
+            assert_eq!(sent["path"], "loras/weird\\name.safetensors");
+        }
     }
 
     #[test]

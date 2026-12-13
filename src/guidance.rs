@@ -417,7 +417,16 @@ fn pin_to_lora(pin: &Value) -> Option<Value> {
 }
 
 pub(crate) fn path_stem(path: &str) -> Option<String> {
-    let file = path.rsplit(['/', '\\']).next().unwrap_or(path).trim();
+    // Separators follow the host. A backslash is part of a Unix file name.
+    // `Path` drops a trailing separator, so reject that before taking the name.
+    let path = path.trim();
+    if path.is_empty() || path.ends_with('/') || (cfg!(windows) && path.ends_with('\\')) {
+        return None;
+    }
+    let file = std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())?
+        .trim();
     if file.is_empty() {
         return None;
     }
@@ -652,6 +661,32 @@ mod tests {
         assert_eq!(path_only[0]["name"], "example-style-pin");
         assert_eq!(path_only[0]["path"], "loras/example-style-pin.safetensors");
         assert_eq!(pin_triggers(&pins), vec!["example-trigger".to_string()]);
+    }
+
+    #[test]
+    fn path_stem_uses_host_path_separators() {
+        assert_eq!(
+            path_stem("loras/example-style-pin.safetensors").as_deref(),
+            Some("example-style-pin")
+        );
+        assert_eq!(
+            path_stem("  loras/example-style-pin.safetensors  ").as_deref(),
+            Some("example-style-pin")
+        );
+        assert_eq!(path_stem("loras/").as_deref(), None);
+        assert_eq!(path_stem("").as_deref(), None);
+        assert_eq!(path_stem("   ").as_deref(), None);
+        if cfg!(windows) {
+            assert_eq!(
+                path_stem(r"loras\example-style-pin.safetensors").as_deref(),
+                Some("example-style-pin")
+            );
+        } else {
+            assert_eq!(
+                path_stem("loras/weird\\name.safetensors").as_deref(),
+                Some("weird\\name")
+            );
+        }
     }
 
     #[test]
