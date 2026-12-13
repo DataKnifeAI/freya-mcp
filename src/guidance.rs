@@ -15,13 +15,17 @@ words at the head of the prompt. A pin is a resource, not the subject. \
 generate_image, generate_video, and generate_series are direct renders: they \
 skip any interview. Call plan only in your own reasoning, then generate.
 
-Generation target: omit backend to use the local worker when /v1/health reports \
-diffusionWorker true. Pass backend=cloud or backend=openrouter for cloud. \
-backend=auto leaves the choice to freya-api (stills stay on OpenRouter unless \
-LoRAs are sent and the worker is ready; GIF uses the worker when it is up). \
-An explicit local request does not fall back to cloud. If the default local \
-worker is down and OpenRouter is configured, the call falls back to cloud and \
-the result includes mcpTarget.
+Generation target: an omitted backend follows FREYA_MCP_GENERATE_BACKEND, \
+which defaults to local. The local default uses the worker when /v1/health \
+reports diffusionWorker true, and falls back to OpenRouter when the worker is \
+down and cloud is configured. The cloud default uses OpenRouter when it is \
+configured, and falls back to the local worker when OpenRouter is not \
+configured and the worker is reachable. The auto default sends auto and lets \
+freya-api choose. Pass backend=cloud or backend=openrouter for cloud, or \
+backend=local for the worker. An explicit target does not fall back. A fallback \
+is reported in mcpTarget. backend=auto on the tool leaves the choice to \
+freya-api (stills stay on OpenRouter unless LoRAs are sent and the worker is \
+ready; GIF uses the worker when it is up).
 
 When loras is omitted, generate copies Studio pinnedLoras (name, path, scale, \
 baseModel, ids). freya-api does not read a pin triggerWord on generate. If a \
@@ -93,7 +97,8 @@ list at generate time, which can differ from an earlier list_pins call. Pass \
 the reviewed pins in `loras` to bind that list, including a card that has only \
 `path`. A missing name is the file stem, the same derivation omitted `loras` \
 uses. Pass `loras` to override the list for one call. An empty `loras` array \
-sends no pins.
+sends no pins. If `styleRef` is set and that list is empty, freya-api may \
+add the style pack's LoRAs. MCP does not change that API behavior.
 - Pin cards may store `triggerWord`. freya-api `/v1/generate` does not read \
 that field from `loras`. MCP appends a listed trigger to the prompt when it is \
 absent, unless enhance=off. A trigger is taken only from the pin that matches \
@@ -126,7 +131,9 @@ and replace the subject, or keep going and unpin.
 A fresh session does not reuse the old prompt, interview answers, complaints, \
 or rejected images. Carry pins the user still wants, generation settings, and \
 a one-line handoff. A character pin that conflicts with the new subject does \
-not auto-apply.
+not auto-apply. Starting fresh does not clear Studio pins. Pass the compatible \
+pins in `loras`, or pass `loras: []` when none should apply. That choice \
+controls this generate only. It does not unpin.
 
 MCP has no Studio session list. \"Fresh session\" means you stop feeding the old \
 subject, draft, and complaints into the next generate. Pins live on the shared \
@@ -170,7 +177,7 @@ Guide a still image. You ask the questions; Freya tools only render.
 3. Call list_pins. If a pin conflicts with the subject, ask once (keep subject with the pin as style, switch subject, or unpin).
 4. If a slot is still open and would change the image, ask at most 3 questions. Otherwise state defaults and continue.
 5. If a reviewed pin lists a trigger that is not already in the prompt, add it now, before generate_image. A Studio miss after list_pins skips the automatic append, so the prompt has to carry the trigger.
-6. Call generate_image with the subject words at the head of the prompt and those triggers already included. To use the pins just reviewed, pass them in loras; omitted loras copies the Studio list at generate time. Omit backend to prefer the local worker. Pass backend=cloud only when the user wants cloud. generate_image also appends a missing pin trigger unless enhance=off.
+6. Call generate_image with the subject words at the head of the prompt and those triggers already included. To use the pins just reviewed, pass them in loras; omitted loras copies the Studio list at generate time. Omit backend to follow FREYA_MCP_GENERATE_BACKEND (local unless the server was started otherwise). Pass backend=cloud only when the user wants cloud. generate_image also appends a missing pin trigger unless enhance=off.
 7. Show the result. Do not start a new interview for lighting or pose.
 
 User request:
@@ -181,8 +188,8 @@ Guide a set or series of stills.
 
 1. Lock the shared subject and a keep-list the user approved (identity, clothing, style). Copy that keep-list unchanged into every prompt.
 2. If count is missing, ask once (for example 1, 4, or a custom number). Cap a huge count and say the cap.
-3. Call generate_series only after the goal is a concrete shared brief. generate_series plans a short batch from `goal`. For tighter control, call generate_image once per panel and change only the named slot.
-4. Omit backend to prefer the local worker. Pass backend=cloud for cloud.
+3. Put reviewed triggers in `goal` before the call. Call generate_series only after the goal is a concrete shared brief. generate_series plans a short batch from `goal` and forwards the same loras to every panel. The planner may rewrite a panel prompt, so use generate_image once per panel when a trigger must stay in every prompt. For tighter control, change only the named slot.
+4. Omit backend to follow FREYA_MCP_GENERATE_BACKEND. Pass backend=cloud for cloud. An explicit backend does not fall back.
 5. Do not rebuild the keep-list from a later complaint or from pin-install talk.
 
 Series request:
@@ -193,7 +200,7 @@ Iterate on the last image. Change only what the user named.
 
 1. Bind \"this\", \"that\", or \"it\" to the last artifact when one image is in view. If the last result was a grid, ask which image before editing.
 2. Restate what stays: subject, pin, aspect, and any keep-list.
-3. Call generate_image with reuseMeta when sampler, seed, and size should stay. Change one slot. Do not use the complaint text as the prompt.
+3. reuseMeta copies the last gallery sidecar only. For a selected older grid image, call gallery_get and pass that sidecar's sampler, seed, and size, or apply that artifact before generating. Change one slot. Do not use the complaint text as the prompt.
 4. \"Try again\" keeps the same draft and may change the seed. \"Make it better\" with no named slot: offer subject, style, framing, text, or new seed. Do not open a new interview.
 5. A new subject is not an iterate. Follow freya://policy/drift-and-sessions.
 
@@ -205,7 +212,7 @@ Guide a video, GIF, icon, logo, or other asset.
 
 1. Lock the subject first. For GIF or video, the action is required; ask if it is missing. Duration and camera can default, and you should say the default.
 2. Local motion is a worker GIF. With backend=local, omit modality or pass modality=gif. modality=video is rejected when the resolved target is local, including the omitted-backend default while the worker is reachable. Pass backend=cloud for cloud video.
-3. Image-to-motion: keep the existing frame's subject. Prompt the motion and camera only.
+3. Image-to-motion: generate_video does not send the existing frame. Describe that frame's subject in the prompt, then the motion and camera. Do not swap in a new subject.
 4. Icons and logos: default square and say so. Keep quoted text in the prompt. Do not invent a brand name.
 5. If the user mixed a still, a video, and a logo in one turn, do the first job and offer the others as choices.
 
