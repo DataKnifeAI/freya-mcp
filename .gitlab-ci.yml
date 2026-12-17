@@ -1,6 +1,6 @@
 # freya-mcp — Harbor publish + semver release + selective Studio mcpImage deploy
 #
-# Source: GitHub DataKnifeAI/freya-mcp → mirror → gitlab.com/dk-raas/dkai/tools/freya-mcp
+# Source: GitHub DataKnifeAI/freya-mcp → mirror → gitlab.com/dk-raas/dkai/freya/freya-mcp
 # Group CI vars (dk-raas/dkai): HARBOR_*, PRD_APPS_KUBECONFIG, FACELESS_CONFIG
 
 stages:
