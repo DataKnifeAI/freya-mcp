@@ -27,13 +27,16 @@ is reported in mcpTarget. backend=auto on the tool leaves the choice to \
 freya-api (stills stay on OpenRouter unless LoRAs are sent and the worker is \
 ready; GIF uses the worker when it is up).
 
-When loras is omitted, generate copies Studio pinnedLoras (name, path, scale, \
-baseModel, ids). freya-api does not read a pin triggerWord on generate. If a \
-pin lists a trigger and the prompt does not already contain it, the prompt \
-gets that trigger appended, unless enhance=off, which leaves the prompt \
-unchanged. An explicit loras list, including [], does not require a Studio \
-read. Style-pack triggers are injected by the API when styleRef is set. \
-Never send API keys. Pin LoRAs only; checkpoints use worker_set_base_model.";
+Job mode: generate_image requires an explicit `loras` list, including []. \
+Omitted loras is an error (it used to copy Studio pins). Prefer backend local; \
+pass backend=cloud when capabilities says the kind is cloud-only or the worker \
+is down. Omitted enhance is off so the prompt is not rewritten. Read \
+freya://policy/job-mode, then capabilities, then generate. \
+freya-api does not read a pin triggerWord on generate. If a pin lists a trigger \
+and the prompt does not already contain it, the prompt gets that trigger \
+appended, unless enhance is off. Style-pack triggers are injected by the API \
+when styleRef is set. Never send API keys. Pin LoRAs only; checkpoints use \
+worker_set_base_model.";
 
 pub const POLICY_ASK: &str = "\
 # When to ask vs proceed
@@ -92,13 +95,10 @@ name is not the subject.
 one question. Choices: fox in that style, knight instead, or unpin. Do not \
 generate the knight while the user asked for the fox. If they dismiss, generate \
 the fox and say how the pin was used.
-- generate_image copies Studio pins when `loras` is omitted. That copy is the \
-list at generate time, which can differ from an earlier list_pins call. Pass \
-the reviewed pins in `loras` to bind that list, including a card that has only \
-`path`. A missing name is the file stem, the same derivation omitted `loras` \
-uses. Pass `loras` to override the list for one call. An empty `loras` array \
-sends no pins. If `styleRef` is set and that list is empty, freya-api may \
-add the style pack's LoRAs. MCP does not change that API behavior.
+- generate_image requires `loras`, including []. Omitting `loras` is an error. \
+Pass the reviewed pins, including a card that has only `path`. A missing name \
+is the file stem. An empty `loras` array sends no pins. If `styleRef` is set \
+and that list is empty, freya-api may add the style pack's LoRAs.
 - Pin cards may store `triggerWord`. freya-api `/v1/generate` does not read \
 that field from `loras`. MCP appends a listed trigger to the prompt when it is \
 absent, unless enhance=off. A trigger is taken only from the pin that matches \
@@ -169,6 +169,67 @@ FREYA_MCP_GENERATE_BACKEND=`cloud` makes the omitted-backend default cloud. \
 `auto` makes the omitted default the API's own auto path. Studio \
 `generateBackend` is not the MCP default. Pass backend on the tool to override.";
 
+pub const POLICY_JOB: &str = "\
+# Job mode (agent packs)
+
+Studio chat interviews. MCP jobs do not. Call capabilities, then job_pack_get, \
+then generate_image with an explicit loras list.
+
+- `loras: []` sends no pins. Never omit loras.
+- `kind` is concept, bust, sprite, tile, icon, or albedo. It sets size when \
+size is omitted. It is not a new engine.
+- job_pack_put stores size, kind, camera, palette, destPrefix, checkpoint, and \
+loras for this Studio. destPrefix is a relative game path such as tiles/dungeon.
+- enhance omitted is off.
+- Prefer local. Use cloud only when capabilities.kinds says local is false and \
+cloud is true (video today), or the user asked for cloud.
+- Do not call /v1/chat. One generate_image per asset when the prompt must stay \
+exact; generate_series may rewrite panels.";
+
+pub const PROMPT_JOB_STILL: &str = "\
+Job a still for a pack. No Studio interview.
+
+1. Read freya://policy/job-mode and call capabilities.
+2. job_pack_get. If kind or dest is missing and would change the file, ask once.
+3. Pass loras explicitly ([] if none). Put listed triggers in the prompt.
+4. generate_image with kind, backend omitted (prefer local), enhance omitted (off).
+5. gallery_get the id. Do not open lighting or pose chips.
+
+User request:
+";
+
+pub const PROMPT_JOB_PACK: &str = "\
+Lock a job pack then generate stills.
+
+1. capabilities. Confirm still.local or still.cloud.
+2. job_pack_put with id, stillKind, destPrefix, optional size/camera/palette, \
+loras [] or the reviewed list. destPrefix must be relative (tiles/example).
+3. For each asset: generate_image with explicit loras, kind from the pack if \
+the request did not name one, backend omitted.
+4. Prefer generate_image per slot over generate_series.
+
+Pack request:
+";
+
+/// MCP generate tools require `loras`, including an empty list.
+pub fn require_explicit_loras<T>(explicit: Option<&[T]>) -> Result<(), String> {
+    match explicit {
+        Some(_) => Ok(()),
+        None => Err(
+            "pass loras (use [] for none). Omitted loras copies Studio pins and is not job-mode."
+                .into(),
+        ),
+    }
+}
+
+/// Omitted enhance is off so job prompts stay verbatim.
+pub fn mcp_enhance(explicit: Option<&str>) -> String {
+    match explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        None => "off".into(),
+        Some(s) => s.to_string(),
+    }
+}
+
 pub const PROMPT_GUIDED_IMAGE: &str = "\
 Guide a still image. You ask the questions; Freya tools only render.
 
@@ -177,7 +238,7 @@ Guide a still image. You ask the questions; Freya tools only render.
 3. Call list_pins. If a pin conflicts with the subject, ask once (keep subject with the pin as style, switch subject, or unpin).
 4. If a slot is still open and would change the image, ask at most 3 questions. Otherwise state defaults and continue.
 5. If a reviewed pin lists a trigger that is not already in the prompt, add it now, before generate_image. A Studio miss after list_pins skips the automatic append, so the prompt has to carry the trigger.
-6. Call generate_image with the subject words at the head of the prompt and those triggers already included. To use the pins just reviewed, pass them in loras; omitted loras copies the Studio list at generate time. Omit backend to follow FREYA_MCP_GENERATE_BACKEND (local unless the server was started otherwise). Pass backend=cloud only when the user wants cloud. generate_image also appends a missing pin trigger unless enhance=off.
+6. Call generate_image with the subject words at the head of the prompt and those triggers already included. Pass those pins in loras, or loras: [] if none. Do not omit loras. Omit backend to follow FREYA_MCP_GENERATE_BACKEND (local unless the server was started otherwise). Pass backend=cloud only when the user wants cloud. generate_image also appends a missing pin trigger unless enhance=off.
 7. Show the result. Do not start a new interview for lighting or pose.
 
 User request:
@@ -374,6 +435,7 @@ pub fn health_flags(health: &Value) -> (bool, bool) {
 
 /// Map Studio pin cards to the `loras` objects `/v1/generate` accepts.
 /// `triggerWord` is omitted: the API does not read it on generate.
+#[cfg(test)]
 pub fn pins_to_loras(pins: &Value) -> Vec<Value> {
     let Some(items) = pins.as_array() else {
         return Vec::new();
@@ -381,6 +443,7 @@ pub fn pins_to_loras(pins: &Value) -> Vec<Value> {
     items.iter().filter_map(pin_to_lora).collect()
 }
 
+#[cfg(test)]
 fn pin_to_lora(pin: &Value) -> Option<Value> {
     let path = pin.get("path").and_then(|p| p.as_str()).unwrap_or("");
     // Studio accepts a path-only card. LoraIn still requires a name, so use the file stem.
@@ -442,6 +505,7 @@ pub(crate) fn path_stem(path: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn json_i64(v: Option<&Value>) -> Option<i64> {
     let v = v?;
     v.as_i64()
@@ -569,6 +633,12 @@ pub fn resource_catalog() -> &'static [(&'static str, &'static str, &'static str
             "generation-target",
             "Local vs cloud generation",
             POLICY_TARGET,
+        ),
+        (
+            "freya://policy/job-mode",
+            "job-mode",
+            "Agent job packs",
+            POLICY_JOB,
         ),
     ]
 }
@@ -714,6 +784,25 @@ mod tests {
         }
         assert!(POLICY_SLOTS.contains("example-red-fox"));
         assert!(resource_body("freya://policy/slots").is_some());
+        assert!(resource_body("freya://policy/job-mode").is_some());
         assert!(resource_body("freya://policy/missing").is_none());
+        assert!(POLICY_JOB.contains("loras: []"));
+        assert!(!POLICY_JOB.contains("civitai.com/models"));
+    }
+
+    #[test]
+    fn omitted_loras_is_job_mode_error() {
+        let empty: [u8; 0] = [];
+        assert!(require_explicit_loras::<u8>(None).is_err());
+        assert!(require_explicit_loras(Some(empty.as_slice())).is_ok());
+        assert!(require_explicit_loras(Some([1].as_slice())).is_ok());
+    }
+
+    #[test]
+    fn omitted_enhance_is_off() {
+        assert_eq!(mcp_enhance(None), "off");
+        assert_eq!(mcp_enhance(Some("")), "off");
+        assert_eq!(mcp_enhance(Some("on")), "on");
+        assert_eq!(mcp_enhance(Some(" auto ")), "auto");
     }
 }

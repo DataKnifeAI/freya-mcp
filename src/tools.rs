@@ -43,7 +43,7 @@ pub struct GenerateArgs {
     /// Short avoid-list for local stills. Omit on cloud if the backend ignores negatives.
     #[serde(default)]
     pub negative_prompt: Option<String>,
-    /// `auto` | `on` | `off` | `prompt-prose` | `prompt-sd`. Use `off` to keep the user's exact words.
+    /// `auto` | `on` | `off` | `prompt-prose` | `prompt-sd`. Omit for `off` (job-mode default).
     #[serde(default)]
     pub enhance: Option<String>,
     /// `local` | `cloud` | `openrouter` | `auto`. Omit to follow FREYA_MCP_GENERATE_BACKEND.
@@ -76,13 +76,16 @@ pub struct GenerateArgs {
     /// Use the last gallery sidecar (sampler, cfg, steps, clip skip, seed). Useful when iterating.
     #[serde(default)]
     pub reuse_meta: Option<bool>,
-    /// LoRA weights for this render. Omit to copy the Studio pin list at generate time.
-    /// Pass the reviewed pins to bind that list, including a path-only card. Pass `[]` to send no pins.
+    /// LoRA weights for this render. Required, including `[]` for no pins. Omitting is an error.
+    /// Pass the reviewed pins to bind that list, including a path-only card.
     /// Each item needs `name`, or a `path` whose file stem supplies the name.
     /// Optional `scale`, `baseModel`, `versionId`, `modelId`.
     /// Do not put `triggerWord` here; freya-api ignores it. Include listed triggers in `prompt` before the call.
     #[serde(default)]
     pub loras: Option<Vec<GenerateLora>>,
+    /// Still kind preset: concept, bust, sprite, tile, icon, albedo. Sets size when size is omitted.
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -104,6 +107,27 @@ pub struct GenerateLora {
     pub version_id: Option<i64>,
     #[serde(default)]
     pub model_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct JobPackArgs {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub still_kind: Option<String>,
+    #[serde(default)]
+    pub size: Option<String>,
+    #[serde(default)]
+    pub camera: Option<String>,
+    #[serde(default)]
+    pub palette: Option<String>,
+    #[serde(default)]
+    pub dest_prefix: Option<String>,
+    #[serde(default)]
+    pub checkpoint: Option<String>,
+    #[serde(default)]
+    pub loras: Option<Vec<GenerateLora>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -299,8 +323,8 @@ pub struct VideoArgs {
     pub model: Option<String>,
     #[serde(default)]
     pub style_ref: Option<String>,
-    /// Omit to copy Studio pins onto the generate body. Pass the reviewed pins to bind that list.
-    /// A path-only card uses the file stem as its name. Pass `[]` for no pins.
+    /// Required, including `[]` for no pins. Omitting is an error.
+    /// A path-only card uses the file stem as its name.
     #[serde(default)]
     pub loras: Option<Vec<GenerateLora>>,
 }
@@ -316,8 +340,8 @@ pub struct SeriesArgs {
     /// `local` | `cloud` | `openrouter` | `auto`. Omit to follow FREYA_MCP_GENERATE_BACKEND.
     #[serde(default)]
     pub backend: Option<String>,
-    /// Omit to copy Studio pins. Pass the reviewed pins to bind that list.
-    /// A path-only card uses the file stem as its name. Pass `[]` for no pins.
+    /// Required, including `[]` for no pins. Omitting is an error.
+    /// A path-only card uses the file stem as its name.
     /// `/v1/series` accepts the same lora objects as generate.
     #[serde(default)]
     pub loras: Option<Vec<GenerateLora>>,
@@ -756,32 +780,27 @@ impl FreyaMcp {
         &self,
         explicit: Option<&[GenerateLora]>,
     ) -> Result<(Vec<Value>, Vec<String>), McpError> {
-        match explicit {
-            Some(items) => {
-                let loras = items
-                    .iter()
-                    .map(lora_arg_json)
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(map_err)?;
-                // An empty list sends no pins and needs no trigger lookup.
-                if loras.is_empty() {
-                    return Ok((loras, Vec::new()));
-                }
-                // A nonempty explicit list does not require Studio. Triggers are
-                // added only when that read succeeds and the pin identity matches.
-                let triggers = match self.studio_pins().await {
-                    Ok(pins) => triggers_for_loras(&pins, &loras),
-                    Err(_) => Vec::new(),
-                };
-                Ok((loras, triggers))
-            }
-            None => {
-                let pins = self.studio_pins().await?;
-                let loras = guidance::pins_to_loras(&pins);
-                let triggers = triggers_for_loras(&pins, &loras);
-                Ok((loras, triggers))
-            }
+        guidance::require_explicit_loras(explicit).map_err(map_err)?;
+        let items = match explicit {
+            Some(items) => items,
+            None => unreachable!("require_explicit_loras"),
+        };
+        let loras = items
+            .iter()
+            .map(lora_arg_json)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(map_err)?;
+        // An empty list sends no pins and needs no trigger lookup.
+        if loras.is_empty() {
+            return Ok((loras, Vec::new()));
         }
+        // A nonempty explicit list does not require Studio. Triggers are
+        // added only when that read succeeds and the pin identity matches.
+        let triggers = match self.studio_pins().await {
+            Ok(pins) => triggers_for_loras(&pins, &loras),
+            Err(_) => Vec::new(),
+        };
+        Ok((loras, triggers))
     }
 
     #[tool(
@@ -789,6 +808,69 @@ impl FreyaMcp {
     )]
     async fn health(&self) -> Result<CallToolResult, McpError> {
         let v = self.api.get_json("/v1/health").await.map_err(map_err)?;
+        json_ok(v)
+    }
+
+    #[tool(
+        description = "Local vs cloud kinds, still kind presets, and agent job rules. Call before a pack. Does not generate."
+    )]
+    async fn capabilities(&self) -> Result<CallToolResult, McpError> {
+        let v = self
+            .api
+            .get_json("/v1/capabilities")
+            .await
+            .map_err(map_err)?;
+        json_ok(v)
+    }
+
+    #[tool(
+        description = "Read the stored job pack (size, kind, destPrefix, loras). Does not generate."
+    )]
+    async fn job_pack_get(&self) -> Result<CallToolResult, McpError> {
+        let v = self.api.get_json("/v1/job-pack").await.map_err(map_err)?;
+        json_ok(v)
+    }
+
+    #[tool(
+        description = "Store a job pack: id, stillKind, size, camera, palette, destPrefix (relative, e.g. tiles/example), checkpoint, loras. Does not generate."
+    )]
+    async fn job_pack_put(
+        &self,
+        Parameters(args): Parameters<JobPackArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let loras = match args.loras {
+            Some(items) => items
+                .iter()
+                .map(lora_arg_json)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(map_err)?,
+            None => Vec::new(),
+        };
+        let body = json!({
+            "id": args.id.unwrap_or_default(),
+            "stillKind": args.still_kind,
+            "size": args.size,
+            "camera": args.camera,
+            "palette": args.palette,
+            "destPrefix": args.dest_prefix,
+            "checkpoint": args.checkpoint,
+            "loras": loras,
+        });
+        let v = self
+            .api
+            .put_json("/v1/job-pack", &body)
+            .await
+            .map_err(map_err)?;
+        json_ok(v)
+    }
+
+    #[tool(description = "Clear the stored job pack. Does not unpin LoRAs.")]
+    async fn job_pack_delete(&self) -> Result<CallToolResult, McpError> {
+        let v = self
+            .api
+            .delete_json("/v1/job-pack", &json!({}))
+            .await
+            .map_err(map_err)?;
         json_ok(v)
     }
 
@@ -801,7 +883,7 @@ impl FreyaMcp {
     }
 
     #[tool(
-        description = "Direct still render. Skips any interview — lock the subject first (see the guided_image prompt). Keep the user's subject words at the head of prompt. Omit backend to follow FREYA_MCP_GENERATE_BACKEND (local by default: worker when health.diffusionWorker is true, else cloud if configured). Pass backend=cloud for OpenRouter. An explicit backend does not fall back. Omit loras to copy Studio pins; that call fails if Studio cannot be read. An explicit loras list still generates if Studio is unreadable, and then no pin trigger is appended. Include a pin's listed trigger word in the prompt. This tool appends a missing pin trigger unless enhance=off, or enhance is omitted and Studio generation meta is off. If that Studio read fails and enhance is omitted, the prompt is left unchanged. To reproduce a gallery or community image, apply it first, then generate with enhance=off and the returned prompt unchanged. Example prompt: example-red-fox on a mossy log, soft morning light."
+        description = "Direct still render. Skips interview (see job_still / guided_image). Keep the user's subject words at the head of prompt. loras is required, including []. Omit backend to prefer local (worker when health.diffusionWorker is true, else cloud if configured). Pass backend=cloud for OpenRouter. An explicit backend does not fall back. Include a pin's listed trigger in the prompt. Omitted enhance is off. kind is concept, bust, sprite, tile, icon, or albedo. Example: example-red-fox on a mossy log, soft morning light."
     )]
     async fn generate_image(
         &self,
@@ -811,16 +893,17 @@ impl FreyaMcp {
             .resolve_generate_target(args.backend.as_deref())
             .await?;
         let (loras, triggers) = self.loras_for_generate(args.loras.as_deref()).await?;
+        let enhance = guidance::mcp_enhance(args.enhance.as_deref());
         let studio = if triggers.is_empty()
-            || prompt_kept_exact(args.enhance.as_deref())
-            || enhance_turns_on(args.enhance.as_deref())
+            || prompt_kept_exact(Some(enhance.as_str()))
+            || enhance_turns_on(Some(enhance.as_str()))
         {
             None
         } else {
             self.api.get_json("/v1/studio").await.ok()
         };
         let prompt_exact =
-            triggers.is_empty() || prompt_stays_exact(args.enhance.as_deref(), studio.as_ref());
+            triggers.is_empty() || prompt_stays_exact(Some(enhance.as_str()), studio.as_ref());
         let prompt = if prompt_exact {
             args.prompt.clone()
         } else {
@@ -829,10 +912,11 @@ impl FreyaMcp {
         let body = json!({
             "prompt": prompt,
             "negativePrompt": args.negative_prompt,
-            "enhance": args.enhance,
+            "enhance": enhance,
             "backend": target.backend,
             "model": args.model,
             "styleRef": args.style_ref,
+            "kind": args.kind,
             "size": args.size,
             "seed": args.seed,
             "steps": args.steps,
@@ -1036,7 +1120,7 @@ impl FreyaMcp {
     }
 
     #[tool(
-        description = "Direct GIF or video render. Ask for the action before calling if it is missing. Omit modality: local targets default to gif, cloud targets default to video. modality=video is rejected when the resolved target is local, including an omitted backend while the worker is reachable; pass backend=cloud for video, or modality=gif for local motion. Omit backend to follow FREYA_MCP_GENERATE_BACKEND. Omit loras to copy Studio pins; that call fails if Studio cannot be read. Pass the reviewed pins to bind that list. See the video_or_asset prompt. Example: example-red-fox runs left to right, camera locked."
+        description = "Direct GIF or video render. Ask for the action before calling if it is missing. Omit modality: local targets default to gif, cloud targets default to video. modality=video is rejected when the resolved target is local, including an omitted backend while the worker is reachable; pass backend=cloud for video, or modality=gif for local motion. Omit backend to follow FREYA_MCP_GENERATE_BACKEND. loras is required, including []. See the video_or_asset prompt. Example: example-red-fox runs left to right, camera locked."
     )]
     async fn generate_video(
         &self,
@@ -1067,7 +1151,7 @@ impl FreyaMcp {
     }
 
     #[tool(
-        description = "Direct short still series from one goal. Lock count and the shared keep-list before calling. Omit backend to follow FREYA_MCP_GENERATE_BACKEND. Omit loras to copy Studio pins; that call fails if Studio cannot be read. The loras list, including [], is forwarded to every panel; freya-api may still add a style pack's LoRAs when styleRef is set and the list is empty. Missing pin triggers are appended to goal. The series planner may rewrite panel prompts, so put triggers in goal and use generate_image per panel when a trigger must stay in every prompt. See the series prompt."
+        description = "Direct short still series from one goal. Lock count and the shared keep-list before calling. Omit backend to follow FREYA_MCP_GENERATE_BACKEND. loras is required, including []. The loras list, including [], is forwarded to every panel; freya-api may still add a style pack's LoRAs when styleRef is set and the list is empty. Missing pin triggers are appended to goal. The series planner may rewrite panel prompts, so put triggers in goal and use generate_image per panel when a trigger must stay in every prompt. See the series prompt."
     )]
     async fn generate_series(
         &self,
@@ -1656,6 +1740,16 @@ fn listed_prompts() -> Vec<Prompt> {
     let arg = Some(vec![request_prompt_arg()]);
     vec![
         Prompt::new(
+            "job_still",
+            Some("Job a still for a pack: capabilities, explicit loras, generate_image. No interview."),
+            arg.clone(),
+        ),
+        Prompt::new(
+            "job_pack",
+            Some("Lock a job pack then generate stills with explicit loras."),
+            arg.clone(),
+        ),
+        Prompt::new(
             "guided_image",
             Some("Guide a still: ask only for open slots, keep the subject, then generate_image."),
             arg.clone(),
@@ -1680,6 +1774,8 @@ fn listed_prompts() -> Vec<Prompt> {
 
 fn prompt_text(name: &str, request: &str) -> Option<String> {
     let head = match name {
+        "job_still" => guidance::PROMPT_JOB_STILL,
+        "job_pack" => guidance::PROMPT_JOB_PACK,
         "guided_image" => guidance::PROMPT_GUIDED_IMAGE,
         "series" => guidance::PROMPT_SERIES,
         "iterate_refine" => guidance::PROMPT_ITERATE,
@@ -1780,7 +1876,9 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "guided_image".to_string(),
+                "job_still".to_string(),
+                "job_pack".into(),
+                "guided_image".into(),
                 "series".into(),
                 "iterate_refine".into(),
                 "video_or_asset".into()
