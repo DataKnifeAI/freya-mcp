@@ -823,7 +823,9 @@ impl FreyaMcp {
         json_ok(v)
     }
 
-    #[tool(description = "Read the stored job pack (size, kind, destPrefix, loras). Does not generate.")]
+    #[tool(
+        description = "Read the stored job pack (size, kind, destPrefix, loras). Does not generate."
+    )]
     async fn job_pack_get(&self) -> Result<CallToolResult, McpError> {
         let v = self.api.get_json("/v1/job-pack").await.map_err(map_err)?;
         json_ok(v)

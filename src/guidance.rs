@@ -435,6 +435,7 @@ pub fn health_flags(health: &Value) -> (bool, bool) {
 
 /// Map Studio pin cards to the `loras` objects `/v1/generate` accepts.
 /// `triggerWord` is omitted: the API does not read it on generate.
+#[cfg(test)]
 pub fn pins_to_loras(pins: &Value) -> Vec<Value> {
     let Some(items) = pins.as_array() else {
         return Vec::new();
@@ -442,6 +443,7 @@ pub fn pins_to_loras(pins: &Value) -> Vec<Value> {
     items.iter().filter_map(pin_to_lora).collect()
 }
 
+#[cfg(test)]
 fn pin_to_lora(pin: &Value) -> Option<Value> {
     let path = pin.get("path").and_then(|p| p.as_str()).unwrap_or("");
     // Studio accepts a path-only card. LoraIn still requires a name, so use the file stem.
@@ -503,6 +505,7 @@ pub(crate) fn path_stem(path: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
 fn json_i64(v: Option<&Value>) -> Option<i64> {
     let v = v?;
     v.as_i64()
